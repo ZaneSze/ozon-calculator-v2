@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { loadTsModule } = require("./ts-module-loader");
 const { calculatePricingRecommendations } = loadTsModule("lib/pricing-recommendations.ts");
-const { summarizePricingOptions } = loadTsModule("lib/pricing-option-summary.ts");
+const { summarizePricingOptions, explainPricingChoice } = loadTsModule("lib/pricing-option-summary.ts");
 const { calculatePriceQuote } = loadTsModule("lib/calculator.ts");
 
 const near = (actual, expected, description) =>
@@ -65,7 +65,7 @@ assert.equal(pending.pendingTax, true);
 assert.equal(pending.recommended, null);
 
 const cards = summarizePricingOptions(higherMargin, 120);
-assert.equal(cards.length, 2, "同一个达标方案同时满足两种推荐口径时，只展示一张卡片");
+assert.equal(cards.length, 3, "同一达标推荐去重，并保留当前售价和低运费方案供比较");
 assert.equal(cards.filter((entry) => entry.recommended).length, 1, "只标记一个首选方案");
 assert.equal(cards[0].option.priceRMB, 155.56, "达到目标的最低报价优先");
 assert.equal(cards[0].highestMargin, true);
@@ -81,4 +81,27 @@ assert.ok(summarizePricingOptions(cliff).every((entry) => entry.competitor === u
 assert.ok(summarizePricingOptions(unreachable).every((entry) => !entry.recommended), "没有方案达标时不强行推荐");
 assert.equal(summarizePricingOptions(pending).length, 0, "税费待估时不显示首选价");
 
-console.log("智能定价回归通过：物流跳档、税费与汇率回算、首选去重、利润率标签及竞品价格比较。");
+const options = {
+  ...higherMargin,
+  recommended: { ...cliff.recommended, priceRMB: 100, profitMargin: 20, shippingFee: 10, meetsTarget: true },
+  keepLowerTier: { ...cliff.keepLowerTier, priceRMB: 120, profitMargin: 42, shippingFee: 10, meetsTarget: true },
+  higherTierTarget: { ...higherMargin.recommended, priceRMB: 170, profitMargin: 55, shippingFee: 30, meetsTarget: true },
+  current: { ...higherMargin.current, priceRMB: 85, profitMargin: 10, shippingFee: 9, meetsTarget: false },
+  targetMargin: 20,
+};
+const expected = {
+  price: [100, 120, 170, 85],
+  margin: [170, 120, 100, 85],
+  balanced: [120, 100, 170, 85],
+};
+for (const [mode, prices] of Object.entries(expected)) {
+  const ordered = summarizePricingOptions(options, 150, mode);
+  assert.deepEqual(Array.from(ordered, (row) => row.option.priceRMB), prices, `${mode} 必须按偏好排序，同时保留目标门槛`);
+  assert.equal(ordered.filter((row) => row.recommended).length, 1);
+  assert.equal(ordered[3].current, true);
+  assert.match(explainPricingChoice(mode, ordered), mode === "price" ? /售价最低/ : mode === "margin" ? /利润率最高/ : /得分最高/);
+}
+assert.match(explainPricingChoice("margin", summarizePricingOptions(options, 150, "margin")), /高于录入竞品 ¥20.00/);
+assert.equal(explainPricingChoice("price", summarizePricingOptions(unreachable)), undefined);
+
+console.log("智能定价回归通过：物流跳档、税费与汇率回算、三种推荐偏好、目标利润率及竞品价格比较。");

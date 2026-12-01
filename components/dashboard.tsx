@@ -39,6 +39,8 @@ import { calculateShippingCost } from "@/lib/data-hub-context";
 import { getCommissionTiersForMode, calculatePriceQuote, calculateSettlementScenario, findBreakEvenSettlementRate, detectShippingDimensionLimits } from "@/lib/calculator";
 import { PricingRecommendationPanel } from "@/components/pricing-recommendation-panel";
 import type { PricingRecommendations } from "@/lib/pricing-recommendations";
+import { PRICING_PREFERENCES, summarizePricingOptions, type PricingPreference } from "@/lib/pricing-option-summary";
+import { calculateImportVat, IMPORT_VAT_RATE } from "@/lib/import-vat";
 import { cnyToRub, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, rubToCny } from "@/lib/currency";
 import { calculateOzonPricing } from "@/lib/ozon-pricing";
 import { isProfitMarginBelowThreshold } from "@/lib/profit-threshold";
@@ -195,6 +197,25 @@ export function Dashboard({
     exchangeRate: effectiveRubPerCny,
     quoteExchangeRate: input.exchangeRate,
   }), [effectiveRubPerCny, effectiveTargetPriceRMB, input]);
+  const [pricingPreference, setPricingPreference] = useState<PricingPreference>("balanced");
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("ozon-pricing-preference");
+      if (saved === "price" || saved === "margin" || saved === "balanced") setPricingPreference(saved);
+    } catch { /* 存储不可用时使用默认推荐策略。 */ }
+  }, []);
+  const changePricingPreference = (preference: PricingPreference) => {
+    setPricingPreference(preference);
+    try { localStorage.setItem("ozon-pricing-preference", preference); } catch { /* 仍可在当前页面切换。 */ }
+  };
+  const competitorRMB = rivalCurrency === "RUB" ? rubToCny(rivalPrice ?? 0, input.exchangeRate) : rivalPrice;
+  const pricingOptions = useMemo(() => pricingRecommendations
+    ? summarizePricingOptions(pricingRecommendations, competitorRMB, pricingPreference)
+    : [], [pricingRecommendations, competitorRMB, pricingPreference]);
+  const preferredPricingOption = pricingOptions.find((entry) => entry.recommended)?.option;
+  const importVat = calculateImportVat(settlementInput, effectiveTargetPriceRMB);
+  const importVatPercent = effectiveTargetPriceRMB > 0 ? importVat.amount / effectiveTargetPriceRMB * 100 : 0;
+  const importVatRate = (IMPORT_VAT_RATE * 100).toFixed(0);
 
   const calculateExchangeScenario = useCallback((worsenPercent: number) => ({
     worsenPercent,
@@ -514,6 +535,7 @@ export function Dashboard({
   const isBelowTargetProfitAfterAds = !result.adRiskControl?.isOverBudget && targetProfitAdRoom < 0;
 
   const costSegments = useMemo(() => {
+    if (effectiveTargetPriceRMB <= 0) return [];
     const baseItems = [
       { label: "采购成本", value: result.costs.purchase + result.costs.domesticShipping + result.costs.packaging, color: "#5B5CF6" },
       { label: "物流运输费", value: result.costs.internationalShipping, color: "#F59E0B" },
@@ -529,7 +551,7 @@ export function Dashboard({
       { label: "退损预估", value: result.costs.returnCost, color: "#F97316" },
       { label: "广告费用", value: result.costs.cpaCost + result.costs.cpcCost, color: "#3B82F6" },
     ].filter((item) => item.value > 0);
-    const denominator = effectiveTargetPriceRMB || 1;
+    const denominator = effectiveTargetPriceRMB;
     const items = baseItems.map((item) => ({ ...item, percent: (item.value / denominator) * 100 }));
     if (result.netProfit >= 0) {
       items.push({ label: "净利润", value: result.netProfit, color: "#EF4444", percent: (result.netProfit / denominator) * 100 });
@@ -593,10 +615,10 @@ export function Dashboard({
                 <div
                   key={segment.label}
                   className="flex items-center justify-center text-[11px] font-black text-white transition-all duration-150 hover:brightness-110 hover:scale-y-[1.04] hover:shadow-lg relative"
-                  style={{ width: `${Math.max(segment.percent, 4)}%`, backgroundColor: segment.color, zIndex: segment.label === "净利润" ? 1 : 0 }}
+                  style={{ width: `${segment.percent}%`, backgroundColor: segment.color, zIndex: segment.label === "净利润" ? 1 : 0 }}
                   title={`${segment.label} ${segment.percent.toFixed(1)}%`}
                 >
-                  {segment.percent >= 4 ? `${segment.percent.toFixed(1)}%` : ""}
+                  {segment.percent >= 8 ? `${segment.percent.toFixed(1)}%` : ""}
                 </div>
               ))}
             </div>
@@ -605,7 +627,7 @@ export function Dashboard({
                 <div key={segment.label} className="flex items-center gap-2 text-[11px] text-slate-600">
                   <span className="h-2.5 w-2.5 rounded-sm shrink-0" style={{ backgroundColor: segment.color }} />
                   <span className="truncate">{segment.label}</span>
-                  <b className="ml-auto whitespace-nowrap">¥{segment.value.toFixed(2)}<span className="text-[10px] text-slate-400"> ({segment.percent.toFixed(1)}%)</span></b>
+                  <b className="ml-auto whitespace-nowrap">¥{segment.value.toFixed(2)}<span className="text-[10px] text-slate-400"> ({segment.percent.toFixed(segment.label === "进口增值税" ? 2 : 1)}%)</span></b>
                 </div>
               ))}
             </div>
@@ -638,15 +660,25 @@ export function Dashboard({
               </div>
             )}
             <div className="mt-2 text-[11px] leading-relaxed text-slate-500">
-              各项成本及利润占售价的百分比。成本合计已包含采购、物流、佣金、手续费、退损、广告等。
+              图例比例按回款计算。{result.netProfit < 0 && "亏损时色条按总成本缩放。"}
             </div>
+            {importVat.amount > 0 && (
+              <p aria-label="进口增值税占比说明" className="mt-2 rounded-md border border-border bg-secondary p-2 text-xs leading-relaxed text-muted-foreground">
+                <strong className="text-foreground">进口 VAT 税率 {importVatRate}%，占回款 {importVatPercent.toFixed(2)}%。</strong>
+                {importVat.basis === "gross"
+                  ? `含税回款 ¥${effectiveTargetPriceRMB.toFixed(2)} × 22 ÷ 122 = ¥${importVat.amount.toFixed(2)}。`
+                  : `税额按（成交货值 + 应付进口关税）× ${importVatRate}% 估算，计税基础 ¥${(importVat.amount / IMPORT_VAT_RATE).toFixed(2)}，税额 ¥${importVat.amount.toFixed(2)}。`}
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>
 
       <PricingRecommendationPanel
         recommendations={pricingRecommendations}
-        competitorRMB={rivalCurrency === "RUB" ? rubToCny(rivalPrice ?? 0, input.exchangeRate) : rivalPrice}
+        options={pricingOptions}
+        preference={pricingPreference}
+        onPreferenceChange={changePricingPreference}
         emptyMessage={pricingRecommendationIssue ?? "暂无可比较的报价。"}
         onApply={(price, channelId) => onApplyPrice?.(price, channelId)}
       />
@@ -789,15 +821,15 @@ export function Dashboard({
                 <div className="h-60">
                   <ResponsiveContainer width="100%" height={230} minWidth={260}>
                     <LineChart data={profitCurve} margin={{ left: 4, right: 18, top: 16, bottom: 6 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E5E7EB" />
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
                       <XAxis
                         dataKey="priceRMB"
                         type="number"
                         domain={["dataMin", "dataMax"]}
-                        tick={{ fontSize: 11, fill: "#64748b" }}
+                        tick={{ fontSize: 11, fill: "var(--chart-axis)" }}
                         tickFormatter={(value) => `¥${Number(value).toFixed(0)}`}
                       />
-                      <YAxis tick={{ fontSize: 11, fill: "#64748b" }} tickFormatter={(value) => `¥${Number(value).toFixed(0)}`} />
+                      <YAxis tick={{ fontSize: 11, fill: "var(--chart-axis)" }} tickFormatter={(value) => `¥${Number(value).toFixed(0)}`} />
                       <RechartsTooltip
                         formatter={(value) => [`¥${Number(value).toFixed(2)}`, "利润"]}
                         labelFormatter={(label, payload) => {
@@ -806,11 +838,12 @@ export function Dashboard({
                             ? `售价 ¥${Number(label).toFixed(2)} | ₽${row.priceRUB?.toFixed(0)} | 佣金 ${row.commissionRate?.toFixed(1)}%`
                             : `售价 ¥${Number(label).toFixed(2)}`;
                         }}
-                        contentStyle={{ fontSize: 12 }}
+                        contentStyle={{ fontSize: 12, backgroundColor: "var(--chart-tooltip)", borderColor: "var(--chart-grid)" }}
+                        labelStyle={{ color: "var(--chart-axis)" }}
                       />
-                      <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="3 3" />
-                      <ReferenceLine x={input.targetPriceRMB} stroke="#5B5CF6" strokeDasharray="4 4" label={{ value: "当前", fill: "#5B5CF6", fontSize: 11 }} />
-                      <Line type="monotone" dataKey="profit" stroke="#5B5CF6" strokeWidth={3} dot={false} activeDot={{ r: 4 }} />
+                      <ReferenceLine y={0} stroke="var(--chart-reference)" strokeDasharray="3 3" />
+                      <ReferenceLine x={input.targetPriceRMB} stroke="var(--chart-line)" strokeDasharray="4 4" label={{ value: "当前", fill: "var(--chart-line)", fontSize: 11 }} />
+                      <Line type="monotone" dataKey="profit" stroke="var(--chart-line)" strokeWidth={3} dot={false} activeDot={{ r: 4 }} />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -836,20 +869,21 @@ export function Dashboard({
               <div className="h-48">
                 <ResponsiveContainer width="100%" height={180} minWidth={200}>
                   <LineChart data={sensitivityData} margin={{ left: 0, right: 8, top: 4, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#E5E7EB" />
-                    <XAxis dataKey="label" tick={{ fontSize: 10, fill: "#64748b" }} />
-                    <YAxis tick={{ fontSize: 10, fill: "#64748b" }} tickFormatter={(value) => `¥${value}`} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
+                    <XAxis dataKey="label" tick={{ fontSize: 10, fill: "var(--chart-axis)" }} />
+                    <YAxis tick={{ fontSize: 10, fill: "var(--chart-axis)" }} tickFormatter={(value) => `¥${value}`} />
                     <RechartsTooltip
                       formatter={(value) => [`¥${Number(value).toFixed(2)}`, "利润"]}
                       labelFormatter={(label, payload) => {
                         const row = payload?.[0]?.payload as { rate?: number; priceRMB?: number } | undefined;
                         return row ? `${label} | 1 CNY = ${row.rate?.toFixed(2)} RUB | 回款 ¥${row.priceRMB?.toFixed(2)}` : String(label);
                       }}
-                      contentStyle={{ fontSize: 11 }}
+                      contentStyle={{ fontSize: 11, backgroundColor: "var(--chart-tooltip)", borderColor: "var(--chart-grid)" }}
+                      labelStyle={{ color: "var(--chart-axis)" }}
                     />
-                    <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="3 3" />
-                    <ReferenceLine x="当前" stroke="#94a3b8" strokeDasharray="3 3" />
-                    <Line type="monotone" dataKey="value" stroke="#5B5CF6" strokeWidth={2.5} dot={{ r: 3, fill: "#fff", strokeWidth: 2 }} />
+                    <ReferenceLine y={0} stroke="var(--chart-reference)" strokeDasharray="3 3" />
+                    <ReferenceLine x="当前" stroke="var(--chart-reference)" strokeDasharray="3 3" />
+                    <Line type="monotone" dataKey="value" stroke="var(--chart-line)" strokeWidth={2.5} dot={{ r: 3, fill: "var(--chart-tooltip)", strokeWidth: 2 }} />
                   </LineChart>
                 </ResponsiveContainer>
               </div>
@@ -956,7 +990,7 @@ export function Dashboard({
               下一步运营建议
             </div>
             {[
-              { label: "建议售价", value: pricingRecommendations?.recommended ? `¥${pricingRecommendations.recommended.priceRMB.toFixed(2)}` : "—", sub: "最低达标价", tone: "text-orange-600" },
+              { label: "建议售价", value: preferredPricingOption ? `¥${preferredPricingOption.priceRMB.toFixed(2)}` : "—", sub: PRICING_PREFERENCES[pricingPreference].label, tone: "text-orange-600" },
               { label: "推荐物流", value: selectedShippingName, sub: "性价比优先", tone: "text-slate-800" },
               {
                 label: "广告上限",

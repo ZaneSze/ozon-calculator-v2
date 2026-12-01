@@ -1,6 +1,9 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 :root {
+  color-scheme: light;
   /* 工作台、卡片和文字 */
   --background: 215 33% 95%;
   --foreground: 217 45% 18%;
@@ -29,6 +32,131 @@
   --profit-positive: 142 71% 45%;
   --profit-negative: 0 72% 50%;
   --warning: 38 92% 50%;
+
+  --chart-grid: #e5e7eb;
+  --chart-axis: #64748b;
+  --chart-line: #5b5cf6;
+  --chart-reference: #94a3b8;
+  --chart-tooltip: hsl(var(--popover));
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: 222 40% 9%;
+  --foreground: 218 42% 93%;
+  --card: 221 37% 15%;
+  --popover: 222 32% 19%;
+  --primary: 226 92% 77%;
+  --primary-foreground: 225 64% 13%;
+  --secondary: 221 32% 20%;
+  --muted-foreground: 218 28% 72%;
+  --accent: 229 38% 25%;
+  --destructive: 0 68% 41%;
+  --border: 220 26% 28%;
+  --input: 218 25% 43%;
+  --profit-positive: 145 65% 66%;
+  --profit-negative: 4 88% 75%;
+  --warning: 40 92% 68%;
+
+  --chart-grid: #394962;
+  --chart-axis: #aabbd6;
+  --chart-line: #a39bff;
+  --chart-reference: #8395b2;
+
+  /* 兼容历史 Tailwind 类的浅底、边框和正文，包括悬停和透明度变体。 */
+  --color-slate-50: #202d43;
+  --color-slate-100: #26354d;
+  --color-slate-200: #37465f;
+  --color-slate-300: #576b89;
+  --color-slate-400: #a9bad4;
+  --color-slate-500: #b4c4da;
+  --color-slate-600: #c1cfe2;
+  --color-slate-700: #d0dbed;
+  --color-slate-800: #e2eaf7;
+  --color-slate-900: #e9f0fa;
+  --color-gray-50: #202d43;
+  --color-gray-100: #26354d;
+  --color-gray-200: #37465f;
+  --color-gray-300: #889bb8;
+  --color-gray-400: #a9bad4;
+  --color-gray-500: #b4c4da;
+  --color-gray-600: #c1cfe2;
+
+  --color-red-50: #3b242d;
+  --color-red-100: #482a35;
+  --color-red-200: #6b3949;
+  --color-red-300: #854956;
+  --color-amber-50: #382b22;
+  --color-amber-100: #473526;
+  --color-amber-200: #654c34;
+  --color-amber-300: #856345;
+  --color-emerald-50: #193831;
+  --color-emerald-100: #20463d;
+  --color-emerald-200: #316354;
+  --color-emerald-300: #3e7c68;
+  --color-green-50: var(--color-emerald-50);
+  --color-green-100: var(--color-emerald-100);
+  --color-green-200: var(--color-emerald-200);
+  --color-green-300: var(--color-emerald-300);
+  --color-indigo-50: #252d52;
+  --color-indigo-100: #303967;
+  --color-indigo-200: #465483;
+  --color-indigo-300: #596ba0;
+  --color-blue-50: #20364f;
+  --color-blue-100: #253f5e;
+  --color-blue-200: #365a85;
+  --color-purple-50: #342b50;
+  --color-purple-100: #403363;
+  --color-purple-200: #584679;
+  --color-orange-50: var(--color-amber-50);
+  --color-orange-100: var(--color-amber-100);
+  --color-yellow-50: var(--color-amber-50);
+  --color-yellow-200: var(--color-amber-200);
+  --color-fuchsia-50: #382740;
+  --color-fuchsia-100: #583959;
+  --color-sky-50: var(--color-blue-50);
+  --color-sky-100: var(--color-blue-100);
+}
+
+.theme-icon-sun,
+[data-theme="dark"] .theme-icon-moon {
+  display: none;
+}
+
+[data-theme="dark"] .theme-icon-sun {
+  display: block;
+}
+
+/* 深色下保留反白按钮，并为旧页面中显式白底的卡片、对话框和提示换底。 */
+[data-theme="dark"] :where(.bg-white) { background-color: hsl(var(--card)); }
+[data-theme="dark"] :where(.bg-white\/25, .bg-white\/40, .bg-white\/50, .bg-white\/60, .bg-white\/70, .bg-white\/75) {
+  background-color: hsl(var(--card) / 0.8);
+}
+[data-theme="dark"] :where(.hover\:bg-white\/40, .hover\:bg-white\/60, .hover\:bg-white\/70):hover {
+  background-color: hsl(var(--muted-foreground) / 0.16);
+}
+[data-theme="dark"] :where(.to-white) { --tw-gradient-to: hsl(var(--card)); }
+[data-theme="dark"] :where(.text-slate-300) { color: hsl(var(--muted-foreground)); }
+
+[data-theme="dark"] :where(.text-red-500, .text-red-600, .text-red-700, .text-red-800, .text-red-900, .text-\[\#EF4444\]) { color: #ffadb7; }
+[data-theme="dark"] :where(.text-red-500\/70) { color: #f4a2ad; }
+[data-theme="dark"] :where(.text-amber-500, .text-amber-600, .text-amber-700, .text-amber-800, .text-amber-900, .text-amber-950, .text-orange-600, .text-orange-700, .text-yellow-500, .text-yellow-600, .text-yellow-700, .text-\[\#F59E0B\]) { color: #f7cc92; }
+[data-theme="dark"] :where(.text-amber-700\/75) { color: #ebc08b; }
+[data-theme="dark"] :where(.text-emerald-600, .text-emerald-700, .text-emerald-800, .text-emerald-900, .text-green-600, .text-green-700) { color: #90e2bb; }
+[data-theme="dark"] :where(.text-emerald-700\/75) { color: #86cead; }
+[data-theme="dark"] :where(.text-indigo-500, .text-indigo-500\/75, .text-indigo-500\/80, .text-indigo-700, .text-\[\#6366F1\], .text-\[\#5B5CF6\]) { color: hsl(var(--primary)); }
+[data-theme="dark"] :where(.text-blue-500, .text-blue-600, .text-blue-700, .text-blue-800, .text-sky-700) { color: #a6d4ff; }
+[data-theme="dark"] :where(.text-purple-600, .text-purple-700, .text-fuchsia-700) { color: #e3b5f3; }
+
+[data-theme="dark"] :where(.dark\:bg-slate-50) { background-color: hsl(var(--primary)); }
+[data-theme="dark"] :where(.dark\:bg-slate-50\/20) { background-color: hsl(var(--primary) / 0.25); }
+[data-theme="dark"] :where(.dark\:border-slate-50) { border-color: hsl(var(--primary)); }
+[data-theme="dark"] :where(.dark\:bg-slate-950) { background-color: hsl(var(--card)); }
+
+[data-theme="dark"] .recharts-default-tooltip {
+  background-color: var(--chart-tooltip) !important;
+  border-color: var(--chart-grid) !important;
+  color: hsl(var(--popover-foreground));
 }
 
 @theme inline {

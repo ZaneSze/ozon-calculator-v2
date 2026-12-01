@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { PricingOption, PricingRecommendations } from "@/lib/pricing-recommendations";
-import { summarizePricingOptions } from "@/lib/pricing-option-summary";
+import { explainPricingChoice, PRICING_PREFERENCES, type PricingCard, type PricingPreference } from "@/lib/pricing-option-summary";
 
 export const PRICING_RECOMMENDATION_ID = "smart-pricing-recommendation";
 
@@ -36,14 +36,16 @@ function PriceResult({ option, showMargin = true }: { option: PricingOption; sho
   );
 }
 
-export function PricingRecommendationPanel({ recommendations, competitorRMB, emptyMessage, onApply }: {
+export function PricingRecommendationPanel({ recommendations, options, preference, onPreferenceChange, emptyMessage, onApply }: {
   recommendations: PricingRecommendations | null;
-  competitorRMB?: number;
+  options: PricingCard[];
+  preference: PricingPreference;
+  onPreferenceChange: (preference: PricingPreference) => void;
   emptyMessage: string;
   onApply: (priceRMB: number, channelId: string) => void;
 }) {
   const { boundary, current, targetMargin, pendingTax } = recommendations ?? {};
-  const options = recommendations ? summarizePricingOptions(recommendations, competitorRMB) : [];
+  const reason = explainPricingChoice(preference, options);
 
   return (
     <Card id={PRICING_RECOMMENDATION_ID} tabIndex={-1} className="scroll-mt-24 border-primary/30">
@@ -51,6 +53,14 @@ export function PricingRecommendationPanel({ recommendations, competitorRMB, emp
         <CardTitle className="text-base font-bold">智能定价推荐</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2 px-4 pb-4 text-xs">
+        <div aria-label="定价推荐偏好" role="group" className="flex flex-wrap gap-1.5">
+          {(Object.keys(PRICING_PREFERENCES) as PricingPreference[]).map((key) => (
+            <Button key={key} type="button" variant="segmented" size="xs" data-active={preference === key}
+              aria-pressed={preference === key} onClick={() => onPreferenceChange(key)}>
+              {PRICING_PREFERENCES[key].label}
+            </Button>
+          ))}
+        </div>
         {!recommendations ? <p className="text-muted-foreground">{emptyMessage}</p> : (
           <>
             <p className="text-muted-foreground">
@@ -58,6 +68,7 @@ export function PricingRecommendationPanel({ recommendations, competitorRMB, emp
               {current && <> · 当前售价 <strong className="text-foreground">{yuan(current.priceRMB)}</strong> · 净利 {yuan(current.netProfit)} · 利润率 <strong className="text-foreground">{percent(current.profitMargin)}</strong></>}
               。采纳后才更新售价和计算物流。
             </p>
+            <p className="text-muted-foreground">{PRICING_PREFERENCES[preference].rule}</p>
             {pendingTax ? <p className="rounded-md bg-amber-50 p-2 text-amber-900">进口增值税待估。请补齐欧元汇率或手动选择计税货值，再比较报价。</p> : (
               <>
                 {boundary && (
@@ -114,8 +125,8 @@ export function PricingRecommendationPanel({ recommendations, competitorRMB, emp
                             {active ? "当前方案" : "采纳"}
                           </Button>
                         </div>
-                        {recommended && <p className="mt-1.5 border-t border-primary/20 pt-1.5 font-medium text-primary">
-                          推荐理由：达到目标利润率，且是可发方案中售价最低的一档。
+                        {recommended && reason && <p className="mt-1.5 border-t border-primary/20 pt-1.5 font-medium text-primary">
+                          推荐理由：{reason}
                         </p>}
                       </li>
                     ))}

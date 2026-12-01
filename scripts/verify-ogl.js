@@ -114,6 +114,8 @@ const newVat = { enabled: true, valueBand: "auto", rubPerEur: 120, customsDutyRM
 const oldPayment = { ...newVat, paidOn: "2026-12-31" };
 const vatAmount = (price, settings, exchangeRate = 12) => calculateImportVat({ importVat: settings, exchangeRate }, price).amount;
 near(vatAmount(122, { ...newVat, valueBand: "upTo200" }), 22);
+near(vatAmount(122, { ...newVat, valueBand: "upTo200" }) / 122 * 100, 22 / 122 * 100);
+near(vatAmount(1000, { ...newVat, valueBand: "over200", customsDutyRMB: 100 }) / 1000 * 100, 24.2);
 near(vatAmount(2000, oldPayment), 0);
 near(vatAmount(2000, { ...newVat, paidOn: "2027-01-01" }), 2000 * 22 / 122);
 near(vatAmount(2000.01, oldPayment), (2000.01 + 100) * 0.22);

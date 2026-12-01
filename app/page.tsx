@@ -5,6 +5,7 @@ import * as XLSX from "xlsx";
 import { InputPanel } from "@/components/input-panel";
 import { Dashboard } from "@/components/dashboard";
 import { PRICING_RECOMMENDATION_ID } from "@/components/pricing-recommendation-panel";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { LogisticsCard } from "@/components/logistics-card";
 import { useDataHub } from "@/lib/data-hub-context";
 import { RotateCcw, Truck, Upload, FileText, Settings, AlertCircle, Clock, Star, WalletCards, X, RefreshCw } from "lucide-react";
@@ -2078,6 +2079,7 @@ export default function Home() {
               <span className="text-[10px] text-slate-400">%</span>
             </div>
             
+            <ThemeToggle />
             {/* 重置按钮 */}
             <div className="hidden border-l border-slate-300 pl-2 sm:block">
               <TooltipProvider>
