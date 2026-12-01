@@ -19,6 +19,7 @@ import {
   Copy,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import {
   Select,
   SelectContent,
@@ -198,23 +199,37 @@ export function Dashboard({
     quoteExchangeRate: input.exchangeRate,
   }), [effectiveRubPerCny, effectiveTargetPriceRMB, input]);
   const [pricingPreference, setPricingPreference] = useState<PricingPreference>("balanced");
+  const [breakdownBasis, setBreakdownBasis] = useState<"sale" | "settlement">("settlement");
   useEffect(() => {
     try {
       const saved = localStorage.getItem("ozon-pricing-preference");
       if (saved === "price" || saved === "margin" || saved === "balanced") setPricingPreference(saved);
+      if (localStorage.getItem("ozon-cost-breakdown-basis") === "sale") setBreakdownBasis("sale");
     } catch { /* 存储不可用时使用默认推荐策略。 */ }
   }, []);
   const changePricingPreference = (preference: PricingPreference) => {
     setPricingPreference(preference);
     try { localStorage.setItem("ozon-pricing-preference", preference); } catch { /* 仍可在当前页面切换。 */ }
   };
+  const changeBreakdownBasis = (basis: "sale" | "settlement") => {
+    setBreakdownBasis(basis);
+    try { localStorage.setItem("ozon-cost-breakdown-basis", basis); } catch { /* 当前页面仍可切换。 */ }
+  };
   const competitorRMB = rivalCurrency === "RUB" ? rubToCny(rivalPrice ?? 0, input.exchangeRate) : rivalPrice;
   const pricingOptions = useMemo(() => pricingRecommendations
     ? summarizePricingOptions(pricingRecommendations, competitorRMB, pricingPreference)
     : [], [pricingRecommendations, competitorRMB, pricingPreference]);
   const preferredPricingOption = pricingOptions.find((entry) => entry.recommended)?.option;
-  const importVat = calculateImportVat(settlementInput, effectiveTargetPriceRMB);
-  const importVatPercent = effectiveTargetPriceRMB > 0 ? importVat.amount / effectiveTargetPriceRMB * 100 : 0;
+  const saleBreakdown = useMemo(() => breakdownBasis === "sale"
+    ? calculatePriceQuote(input, commission, selectedChannel)
+    : null, [breakdownBasis, input, commission, selectedChannel]);
+  const breakdownAmount = saleBreakdown?.priceRMB ?? effectiveTargetPriceRMB;
+  const breakdownCosts = saleBreakdown?.costs ?? result.costs;
+  const breakdownTaxes = saleBreakdown?.taxes ?? result.taxes;
+  const breakdownProfit = saleBreakdown?.netProfit ?? result.netProfit;
+  const breakdownLabel = breakdownBasis === "sale" ? "售价" : "预计回款";
+  const importVat = saleBreakdown?.importVat ?? calculateImportVat(settlementInput, effectiveTargetPriceRMB);
+  const importVatPercent = breakdownAmount > 0 ? importVat.amount / breakdownAmount * 100 : 0;
   const importVatRate = (IMPORT_VAT_RATE * 100).toFixed(0);
 
   const calculateExchangeScenario = useCallback((worsenPercent: number) => ({
@@ -535,29 +550,28 @@ export function Dashboard({
   const isBelowTargetProfitAfterAds = !result.adRiskControl?.isOverBudget && targetProfitAdRoom < 0;
 
   const costSegments = useMemo(() => {
-    if (effectiveTargetPriceRMB <= 0) return [];
+    if (breakdownAmount <= 0) return [];
     const baseItems = [
-      { label: "采购成本", value: result.costs.purchase + result.costs.domesticShipping + result.costs.packaging, color: "#5B5CF6" },
-      { label: "物流运输费", value: result.costs.internationalShipping, color: "#F59E0B" },
-      { label: "OGL电子服务费", value: result.costs.oglServiceFee || 0, color: "#2563EB" },
-      { label: "进口增值税", value: result.costs.importVat || 0, color: "#7C3E84" },
-      { label: "其他增值税", value: result.taxes?.vatPayable || 0, color: "#9D174D" },
-      { label: "企业所得税", value: result.taxes?.corporateTax || 0, color: "#64748B" },
-      { label: "平台佣金", value: result.costs.commission, color: "#10B981" },
-      { label: "支付手续费", value: result.costs.paymentFee, color: "#8B5CF6" },
-      { label: "星星计划", value: result.costs.starPlanFee || 0, color: "#EC4899" },
-      { label: "Ozon Premium", value: result.costs.ozonPremiumFee || 0, color: "#0EA5E9" },
-      { label: "提现手续费", value: result.costs.withdrawalFee, color: "#06B6D4" },
-      { label: "退损预估", value: result.costs.returnCost, color: "#F97316" },
-      { label: "广告费用", value: result.costs.cpaCost + result.costs.cpcCost, color: "#3B82F6" },
+      { label: "采购成本", value: breakdownCosts.purchase + breakdownCosts.domesticShipping + breakdownCosts.packaging, color: "#5B5CF6" },
+      { label: "物流运输费", value: breakdownCosts.internationalShipping, color: "#F59E0B" },
+      { label: "OGL电子服务费", value: breakdownCosts.oglServiceFee || 0, color: "#2563EB" },
+      { label: "进口增值税", value: breakdownCosts.importVat || 0, color: "#7C3E84" },
+      { label: "其他增值税", value: breakdownTaxes?.vatPayable || 0, color: "#9D174D" },
+      { label: "企业所得税", value: breakdownTaxes?.corporateTax || 0, color: "#64748B" },
+      { label: "平台佣金", value: breakdownCosts.commission, color: "#10B981" },
+      { label: "支付手续费", value: breakdownCosts.paymentFee, color: "#8B5CF6" },
+      { label: "星星计划", value: breakdownCosts.starPlanFee || 0, color: "#EC4899" },
+      { label: "Ozon Premium", value: breakdownCosts.ozonPremiumFee || 0, color: "#0EA5E9" },
+      { label: "提现手续费", value: breakdownCosts.withdrawalFee, color: "#06B6D4" },
+      { label: "退损预估", value: breakdownCosts.returnCost, color: "#F97316" },
+      { label: "广告费用", value: breakdownCosts.cpaCost + breakdownCosts.cpcCost, color: "#3B82F6" },
     ].filter((item) => item.value > 0);
-    const denominator = effectiveTargetPriceRMB;
-    const items = baseItems.map((item) => ({ ...item, percent: (item.value / denominator) * 100 }));
-    if (result.netProfit >= 0) {
-      items.push({ label: "净利润", value: result.netProfit, color: "#EF4444", percent: (result.netProfit / denominator) * 100 });
+    const items = baseItems.map((item) => ({ ...item, percent: (item.value / breakdownAmount) * 100 }));
+    if (breakdownProfit > 0) {
+      items.push({ label: "净利润", value: breakdownProfit, color: "#EF4444", percent: (breakdownProfit / breakdownAmount) * 100 });
     }
     return items;
-  }, [effectiveTargetPriceRMB, result.costs, result.netProfit, result.taxes]);
+  }, [breakdownAmount, breakdownCosts, breakdownProfit, breakdownTaxes]);
 
   const sensitivityData = useMemo(() => {
     return [-15, -10, -5, 0, 5, 10, 15].map((percent) => {
@@ -606,9 +620,27 @@ export function Dashboard({
         </CardHeader>
         <CardContent className="grid gap-3 px-4 pb-4">
           <div className="rounded-xl border border-slate-200 bg-white p-3">
-            <div className="mb-3 flex items-center justify-between text-xs">
-              <span className="font-bold text-slate-700">售价构成占比</span>
-              <span className="text-slate-500">回款口径：¥{effectiveTargetPriceRMB.toFixed(2)}</span>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-foreground">{breakdownLabel}构成占比</span>
+              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="构成占比口径">
+                <Button type="button" size="xs" variant="segmented" aria-pressed={breakdownBasis === "sale"}
+                  data-active={breakdownBasis === "sale"} onClick={() => changeBreakdownBasis("sale")}>售价口径</Button>
+                <Button type="button" size="xs" variant="segmented" aria-pressed={breakdownBasis === "settlement"}
+                  data-active={breakdownBasis === "settlement"} onClick={() => changeBreakdownBasis("settlement")}>预计回款口径</Button>
+                <TooltipProvider delayDuration={150} disableHoverableContent>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button type="button" variant="outline" size="iconXs" className="h-6 w-6 rounded-full"
+                        aria-label="构成占比口径说明">?</Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" className="max-w-[min(18rem,calc(100vw-2rem))] space-y-1 text-xs leading-relaxed">
+                      <p><strong>售价口径：</strong>以目标售价为分母，成本和净利按当前汇率测算。</p>
+                      <p><strong>预计回款口径：</strong>卢布售价保持不变，成本和净利按加入汇率缓冲后的汇率测算，以扣费用前的预计回款为分母。</p>
+                      <p>汇率缓冲为 0% 时，两种口径相同。</p>
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              </div>
             </div>
             <div className="flex h-14 overflow-hidden rounded-lg bg-slate-100">
               {costSegments.map((segment) => (
@@ -631,42 +663,34 @@ export function Dashboard({
                 </div>
               ))}
             </div>
-            <div className="mt-4 inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-              <span className="text-slate-500">回款：</span>
-              <b className="text-slate-800">¥{effectiveTargetPriceRMB.toFixed(2)}</b>
-              <span className="mx-2 text-slate-300">|</span>
-              <span className="text-slate-500">总成本：</span>
-              <b className="text-slate-800">¥{result.costs.total.toFixed(2)}</b>
-              <span className="mx-2 text-slate-300">|</span>
-              <span className="text-slate-500">净利润：</span>
-              <b className={result.netProfit >= 0 ? "text-red-600" : "text-emerald-600"}>¥{result.netProfit.toFixed(2)}</b>
+            <div className="mt-4 inline-flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-secondary px-3 py-2 text-xs">
+              <span className="text-muted-foreground">{breakdownLabel}：<b className="text-foreground">¥{breakdownAmount.toFixed(2)}</b></span>
+              <span className="text-muted-foreground">总成本：<b className="text-foreground">¥{breakdownCosts.total.toFixed(2)}</b></span>
+              <span className="text-muted-foreground">净利润：<b className={getFinanceTextClass(breakdownProfit)}>¥{breakdownProfit.toFixed(2)}</b></span>
             </div>
             {!selectedChannel && <p className="mt-1 text-xs text-amber-800">暂无可发物流，当前利润为未计运费的估算。</p>}
-            {result.warnings.some((warning) => warning.startsWith("进口增值税待估")) &&
+            {importVat.basis === "missing-rate" &&
               <p className="mt-1 text-xs text-amber-800">缺少欧元汇率，当前利润暂未扣除进口增值税。</p>}
             {input.multiItemCount > 1 && (
               <div className="mt-2 rounded-md border bg-secondary px-2 py-1 text-xs">
                 {multiItemProfit ? (
                   <>
                     <p>{input.multiItemCount} 件装 · {multiItemProfit.channelName} · 整单净利 <b>¥{multiItemProfit.totalProfit.toFixed(2)}</b> · 单件净利 ¥{multiItemProfit.profitPerItem.toFixed(2)}</p>
-                    <p className="text-muted-foreground">体积重按单件乘件数估算，请核对打包后的外部尺寸。</p>
+                    <p className="text-muted-foreground">按预计回款测算。体积重按单件乘件数估算，请核对打包后的外部尺寸。</p>
                   </>
                 ) : <p className="text-amber-800">暂无符合整单货值和重量的渠道，无法估算多件装利润。</p>}
               </div>
             )}
-            {result.netProfit < 0 && (
+            {breakdownProfit < 0 && (
               <div className="mt-1 text-[11px] text-emerald-600 font-medium">
-                ⚠ 当前售价低于总成本，亏损 ¥{Math.abs(result.netProfit).toFixed(2)}
+                ⚠ 当前{breakdownLabel}低于总成本，亏损 ¥{Math.abs(breakdownProfit).toFixed(2)}。色条按总成本缩放。
               </div>
             )}
-            <div className="mt-2 text-[11px] leading-relaxed text-slate-500">
-              图例比例按回款计算。{result.netProfit < 0 && "亏损时色条按总成本缩放。"}
-            </div>
             {importVat.amount > 0 && (
               <p aria-label="进口增值税占比说明" className="mt-2 rounded-md border border-border bg-secondary p-2 text-xs leading-relaxed text-muted-foreground">
-                <strong className="text-foreground">进口 VAT 税率 {importVatRate}%，占回款 {importVatPercent.toFixed(2)}%。</strong>
+                <strong className="text-foreground">进口 VAT 税率 {importVatRate}%，占{breakdownLabel} {importVatPercent.toFixed(2)}%。</strong>
                 {importVat.basis === "gross"
-                  ? `含税回款 ¥${effectiveTargetPriceRMB.toFixed(2)} × 22 ÷ 122 = ¥${importVat.amount.toFixed(2)}。`
+                  ? `含税${breakdownLabel} ¥${breakdownAmount.toFixed(2)} × 22 ÷ 122 = ¥${importVat.amount.toFixed(2)}。`
                   : `税额按（成交货值 + 应付进口关税）× ${importVatRate}% 估算，计税基础 ¥${(importVat.amount / IMPORT_VAT_RATE).toFixed(2)}，税额 ¥${importVat.amount.toFixed(2)}。`}
               </p>
             )}
