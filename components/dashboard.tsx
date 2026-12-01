@@ -39,7 +39,7 @@ import { calculateShippingCost } from "@/lib/data-hub-context";
 import { getCommissionTiersForMode, calculatePriceQuote, calculateSettlementScenario, findBreakEvenSettlementRate, detectShippingDimensionLimits } from "@/lib/calculator";
 import { PricingRecommendationPanel } from "@/components/pricing-recommendation-panel";
 import type { PricingRecommendations } from "@/lib/pricing-recommendations";
-import { cnyToRub, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny } from "@/lib/currency";
+import { cnyToRub, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, rubToCny } from "@/lib/currency";
 import { calculateOzonPricing } from "@/lib/ozon-pricing";
 import { isProfitMarginBelowThreshold } from "@/lib/profit-threshold";
 import { WeightWithKg } from "@/components/weight-with-kg";
@@ -646,6 +646,7 @@ export function Dashboard({
 
       <PricingRecommendationPanel
         recommendations={pricingRecommendations}
+        competitorRMB={rivalCurrency === "RUB" ? rubToCny(rivalPrice ?? 0, input.exchangeRate) : rivalPrice}
         emptyMessage={pricingRecommendationIssue ?? "暂无可比较的报价。"}
         onApply={(price, channelId) => onApplyPrice?.(price, channelId)}
       />

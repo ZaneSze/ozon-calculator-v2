@@ -1,23 +1,31 @@
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Star } from "lucide-react";
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { PricingOption, PricingRecommendations } from "@/lib/pricing-recommendations";
+import { summarizePricingOptions } from "@/lib/pricing-option-summary";
 
 export const PRICING_RECOMMENDATION_ID = "smart-pricing-recommendation";
 
 const yuan = (value: number) => `¥${value.toFixed(2)}`;
 const percent = (value: number) => `${value.toFixed(2)}%`;
 
-function sameOption(first: PricingOption | null, second: PricingOption | null) {
-  return Boolean(first && second && first.channelId === second.channelId && Math.abs(first.priceRMB - second.priceRMB) < 0.005);
+function OptionTag({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "good" | "warning" }) {
+  const colors = {
+    neutral: "border-border bg-card text-foreground",
+    good: "border-emerald-200 bg-emerald-50 text-emerald-900",
+    warning: "border-amber-200 bg-amber-50 text-amber-900",
+  };
+  return <span className={`rounded border px-1.5 py-0.5 tabular-nums ${colors[tone]}`}>{children}</span>;
 }
 
-function PriceResult({ option }: { option: PricingOption }) {
+function PriceResult({ option, showMargin = true }: { option: PricingOption; showMargin?: boolean }) {
   return (
     <>
       <p className="break-words font-medium text-foreground">{option.channelName}</p>
       <p className="mt-1 tabular-nums">
-        物流 {yuan(option.shippingFee)} · 净利 {yuan(option.netProfit)} · 利润率 {percent(option.profitMargin)}
+        物流 {yuan(option.shippingFee)} · 净利 {yuan(option.netProfit)}
+        {showMargin && <> · 利润率 {percent(option.profitMargin)}</>}
       </p>
       {option.oglServiceFee > 0 && (
         <p className="mt-0.5 tabular-nums text-muted-foreground">
@@ -28,20 +36,14 @@ function PriceResult({ option }: { option: PricingOption }) {
   );
 }
 
-export function PricingRecommendationPanel({ recommendations, emptyMessage, onApply }: {
+export function PricingRecommendationPanel({ recommendations, competitorRMB, emptyMessage, onApply }: {
   recommendations: PricingRecommendations | null;
+  competitorRMB?: number;
   emptyMessage: string;
   onApply: (priceRMB: number, channelId: string) => void;
 }) {
-  const { boundary, current, recommended, keepLowerTier, higherTierTarget, targetMargin, pendingTax } = recommendations ?? {};
-  const options: { label: string; option: PricingOption }[] = [];
-  if (recommended) options.push({ label: sameOption(recommended, keepLowerTier ?? null) ? "最低达标价 · 保留低运费档" : "最低达标价", option: recommended });
-  if (keepLowerTier && !sameOption(keepLowerTier, recommended ?? null)) options.push({
-    label: keepLowerTier.meetsTarget ? "保留低运费档" : "低运费档上限 · 低于目标", option: keepLowerTier,
-  });
-  if (higherTierTarget && !sameOption(higherTierTarget, recommended ?? null) && !sameOption(higherTierTarget, keepLowerTier ?? null)) {
-    options.push({ label: "跳档后达标价", option: higherTierTarget });
-  }
+  const { boundary, current, targetMargin, pendingTax } = recommendations ?? {};
+  const options = recommendations ? summarizePricingOptions(recommendations, competitorRMB) : [];
 
   return (
     <Card id={PRICING_RECOMMENDATION_ID} tabIndex={-1} className="scroll-mt-24 border-primary/30">
@@ -79,24 +81,44 @@ export function PricingRecommendationPanel({ recommendations, emptyMessage, onAp
                     </div>
                   </div>
                 )}
-                {!recommended && <p className="rounded-md bg-secondary p-2 text-foreground">当前筛选范围内没有达到目标利润率的报价。</p>}
+                {!options.some((entry) => entry.recommended) && <p className="rounded-md bg-secondary p-2 text-foreground">当前筛选范围内没有达到目标利润率的报价。</p>}
                 {options.length > 0 && (
-                  <ul className="space-y-1.5">
-                    {options.map(({ label, option }) => {
-                      const active = sameOption(option, current ?? null);
-                      return (
-                        <li key={label} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-secondary px-2.5 py-2">
-                          <div className="min-w-0">
-                            <p className="mb-0.5 font-semibold tabular-nums">{label} <b className="ml-1 text-primary">{yuan(option.priceRMB)}</b> <span className="font-normal text-muted-foreground">≈ {option.priceRUB.toFixed(2)} ₽</span></p>
-                            <PriceResult option={option} />
+                  <ul aria-label="可选定价方案" className="space-y-2">
+                    {options.map(({ title, option, competitor, recommended, current: active, lowestPrice, lowestShipping, highestMargin }) => (
+                      <li key={title} className={`rounded-md border px-2.5 py-2 ${recommended ? "border-primary ring-1 ring-inset ring-primary/25 bg-accent" : "border-border bg-secondary"}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1 basis-[12rem]">
+                            <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-semibold tabular-nums">
+                              {recommended && <span className="inline-flex items-center gap-1 rounded bg-primary px-1.5 py-0.5 text-primary-foreground">
+                                <Star aria-hidden="true" className="h-3 w-3" /> 推荐
+                              </span>}
+                              <span>{title}</span>
+                              <b className="text-base leading-none text-primary">{yuan(option.priceRMB)}</b>
+                              <span className="font-normal text-muted-foreground">≈ {option.priceRUB.toFixed(2)} ₽</span>
+                            </div>
+                            <div className="mb-1.5 flex flex-wrap gap-1">
+                              <OptionTag tone={option.meetsTarget ? "good" : "warning"}>
+                                利润率 {percent(option.profitMargin)} · {option.meetsTarget ? "达标" : "未达标"}
+                              </OptionTag>
+                              {competitor ? <OptionTag tone={competitor.position === "below" ? "good" : competitor.position === "above" ? "warning" : "neutral"}>
+                                {competitor.position === "equal" ? "与录入竞品同价"
+                                  : `比录入竞品${competitor.position === "below" ? "低" : "高"} ${yuan(competitor.difference)}`}
+                              </OptionTag> : lowestPrice ? <OptionTag>方案中售价最低</OptionTag> : null}
+                              {lowestShipping && <OptionTag>方案中运费最低</OptionTag>}
+                              {highestMargin && <OptionTag>方案中利润率最高</OptionTag>}
+                            </div>
+                            <PriceResult option={option} showMargin={false} />
                           </div>
-                          <Button type="button" size="xs" variant={option.meetsTarget ? "default" : "outline"} disabled={active}
-                            aria-label={active ? undefined : `采纳${label} ${yuan(option.priceRMB)}`} onClick={() => onApply(option.priceRMB, option.channelId)}>
+                          <Button type="button" size="xs" variant={recommended ? "default" : "outline"} disabled={active}
+                            aria-label={active ? undefined : `采纳${title} ${yuan(option.priceRMB)}`} onClick={() => onApply(option.priceRMB, option.channelId)}>
                             {active ? "当前方案" : "采纳"}
                           </Button>
-                        </li>
-                      );
-                    })}
+                        </div>
+                        {recommended && <p className="mt-1.5 border-t border-primary/20 pt-1.5 font-medium text-primary">
+                          推荐理由：达到目标利润率，且是可发方案中售价最低的一档。
+                        </p>}
+                      </li>
+                    ))}
                   </ul>
                 )}
               </>

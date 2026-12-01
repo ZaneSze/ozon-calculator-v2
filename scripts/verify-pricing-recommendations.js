@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { loadTsModule } = require("./ts-module-loader");
 const { calculatePricingRecommendations } = loadTsModule("lib/pricing-recommendations.ts");
+const { summarizePricingOptions } = loadTsModule("lib/pricing-option-summary.ts");
 const { calculatePriceQuote } = loadTsModule("lib/calculator.ts");
 
 const near = (actual, expected, description) =>
@@ -63,4 +64,21 @@ const pending = calculatePricingRecommendations({ ...input, importVat: { enabled
 assert.equal(pending.pendingTax, true);
 assert.equal(pending.recommended, null);
 
-console.log("智能定价回归通过：连续及有缺口的物流跳档、重叠渠道、目标利润率、税费与汇率回算。");
+const cards = summarizePricingOptions(higherMargin, 120);
+assert.equal(cards.length, 2, "同一个达标方案同时满足两种推荐口径时，只展示一张卡片");
+assert.equal(cards.filter((entry) => entry.recommended).length, 1, "只标记一个首选方案");
+assert.equal(cards[0].option.priceRMB, 155.56, "达到目标的最低报价优先");
+assert.equal(cards[0].highestMargin, true);
+assert.equal(cards[0].competitor.position, "above");
+near(cards[0].competitor.difference, 35.56, "比录入竞品高的金额");
+assert.equal(cards[1].option.meetsTarget, false, "便宜但不达标的方案不可标为推荐");
+assert.equal(cards[1].lowestPrice, true);
+assert.equal(cards[1].lowestShipping, true);
+assert.equal(cards[1].competitor.position, "below");
+near(cards[1].competitor.difference, 20, "比录入竞品低的金额");
+assert.equal(summarizePricingOptions(cliff, 100.004)[0].competitor.position, "equal", "按可见的人民币分比较竞品售价");
+assert.ok(summarizePricingOptions(cliff).every((entry) => entry.competitor === undefined), "没有录入竞品时只比较本页方案");
+assert.ok(summarizePricingOptions(unreachable).every((entry) => !entry.recommended), "没有方案达标时不强行推荐");
+assert.equal(summarizePricingOptions(pending).length, 0, "税费待估时不显示首选价");
+
+console.log("智能定价回归通过：物流跳档、税费与汇率回算、首选去重、利润率标签及竞品价格比较。");
