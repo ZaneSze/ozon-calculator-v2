@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "test": "node scripts/verify-parsers.js && node scripts/verify-ogl.js",
+    "test": "node scripts/verify-parsers.js && node scripts/verify-ogl.js && node scripts/verify-shipping-eligibility.js && node scripts/verify-batch-currencies.js && node scripts/verify-fx-boundaries.js && node scripts/verify-calculation-chain.js && node scripts/verify-pricing-recommendations.js",
     "start": "next start"
   },
   "dependencies": {

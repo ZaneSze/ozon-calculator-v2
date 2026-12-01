@@ -7,6 +7,7 @@ const { performFullCalculation, reversePriceFromMargin, calculateSixTierPricing,
 const { parseBillingWeight, calculateShippingCost } = loadTsModule("lib/data-hub-context.tsx");
 const { DEFAULT_SHIPPING_DATA } = loadTsModule("lib/default-data.ts");
 const { DEFAULT_OGL_DATA } = loadTsModule("lib/ogl-default-data.ts");
+const { calculateImportVat } = loadTsModule("lib/import-vat.ts");
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 0.00001, `预期${expected}，实际${actual}`);
 const workbook = XLSX.readFile("public/data/OGL_2026-08-24.xlsx");
 const rows = name => XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: "", raw: false });
@@ -108,4 +109,38 @@ for (const purchaseCost of [30, 100, 300, 700]) {
     assert.ok(performFullCalculation({ ...trial, targetPriceRMB: tier.priceRMB }, commission, matching).profitMargin + 0.00001 >= tier.profitMargin);
   }
 }
-console.log("OGL验证通过：官方中英文表、CSV/XLS/XLSX、体积重、费用边界、并存更新、利润与反推售价。");
+// 1 EUR = 120 RUB，1 CNY = 12 RUB，€200 边界为 ¥2000。
+const newVat = { enabled: true, valueBand: "auto", rubPerEur: 120, customsDutyRMB: 100 };
+const oldPayment = { ...newVat, paidOn: "2026-12-31" };
+const vatAmount = (price, settings, exchangeRate = 12) => calculateImportVat({ importVat: settings, exchangeRate }, price).amount;
+near(vatAmount(122, { ...newVat, valueBand: "upTo200" }), 22);
+near(vatAmount(2000, oldPayment), 0);
+near(vatAmount(2000, { ...newVat, paidOn: "2027-01-01" }), 2000 * 22 / 122);
+near(vatAmount(2000.01, oldPayment), (2000.01 + 100) * 0.22);
+near(vatAmount(2000.01, { ...oldPayment, enabled: false }), 0);
+near(vatAmount(2000 / 1.25, newVat, 12 * 1.25), 1600 * 22 / 122);
+assert.equal(calculateImportVat({ importVat: { enabled: true, valueBand: "auto" }, exchangeRate: 12 }, 122).basis, "missing-rate");
+
+for (const channel of [small, { ...small, logisticsMode: "thirdParty" }]) {
+  const trial = { ...input, targetPriceRMB: 2100, purchaseCost: 1320, importVat: oldPayment };
+  const untaxed = performFullCalculation({ ...trial, importVat: { enabled: false } }, commission, channel);
+  const taxed = performFullCalculation(trial, commission, channel);
+  near(taxed.costs.total - untaxed.costs.total, 484);
+  near(untaxed.netProfit - taxed.netProfit, 484);
+  near(taxed.costs.importVat, 484);
+  near(taxed.roi, taxed.netProfit / taxed.costs.total * 100);
+  const fixed = taxed.costs.purchase + taxed.costs.domesticShipping + taxed.costs.packaging + taxed.costs.internationalShipping + taxed.costs.returnCost;
+  near(calculateProfitCurve([2100], 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", channel, oldPayment)[0].profit, taxed.netProfit);
+  const stress = calculateExchangeRateStressTest(2100, 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", channel, oldPayment);
+  near(stress.at5PercentDrop, performFullCalculation({ ...trial, exchangeRate: 12.6, targetPriceRMB: 2000 }, commission, channel).netProfit);
+  const bundle = { ...trial, targetPriceRMB: 1100 };
+  const twoTaxed = calculateMultiItemProfit(2, bundle, channel, commission);
+  const twoUntaxed = calculateMultiItemProfit(2, { ...bundle, importVat: { enabled: false } }, channel, commission);
+  near(twoUntaxed.totalProfit - twoTaxed.totalProfit, (2200 + 100) * 0.22);
+  const solved = reversePriceFromMargin(20, trial, commission, channel);
+  assert.ok(solved.priceRMB > 2000 && !solved.error, "反推售价应跨过 €200 并计税");
+  const solvedResult = performFullCalculation({ ...trial, targetPriceRMB: solved.priceRMB }, commission, channel);
+  assert.ok(solvedResult.profitMargin >= 20);
+  assert.ok(performFullCalculation({ ...trial, targetPriceRMB: solved.priceRMB - 0.01 }, commission, channel).profitMargin < 20);
+}
+console.log("物流与税费验证通过：OGL导入和计费、进口增值税日期及€200边界、利润与反推售价。");

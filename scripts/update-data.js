@@ -17,8 +17,10 @@ const {
   selectCommissionSheetName,
 } = loadTsModule(path.join("lib", "commission-parsing.ts"));
 const {
+  isShippingAttributeAllowed,
   normalizeLimitValue,
   parseDeliveryTime,
+  parseShippingDimensionLimits,
   parseShippingRateString,
   parseValueRange,
 } = loadTsModule(path.join("lib", "logistics-parsing.ts"));
@@ -104,20 +106,6 @@ function parseEuropeanNumber(value, fallback = 0) {
   if (value === null || value === undefined || value === "" || value === "-") return fallback;
   const parsed = parseLocalizedNumber(value);
   return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function parseDimensionString(dimStr) {
-  const result = { maxSum: 999, maxLength: 999 };
-  if (!dimStr || String(dimStr).trim() === "") return result;
-  const value = String(dimStr);
-
-  const sumMatch = value.match(/(?:总和|三边和|sum of sides|sum).*?[≤<=>=]+\s*(\d+)/i);
-  if (sumMatch) result.maxSum = Number.parseInt(sumMatch[1], 10);
-
-  const lengthMatch = value.match(/(?:长边|最长边|length).*?[≤<=>=]+\s*(\d+)/i);
-  if (lengthMatch) result.maxLength = Number.parseInt(lengthMatch[1], 10);
-
-  return result;
 }
 
 function parseVolumetricDivisorFromBillingType(billingType) {
@@ -216,7 +204,9 @@ function parseShippingRows(rows) {
     const rating = parseEuropeanNumber(row[4]);
     const time = parseDeliveryTime(row[5] || "");
     const { fixFee, varFeePerGram } = parseShippingRateString(row[6] || "");
-    const dimension = parseDimensionString(row[9] || "");
+    const dimension = parseShippingDimensionLimits(row[9] || "");
+    const maxLength = Number.isFinite(dimension.maxLength) ? dimension.maxLength : 999999;
+    const maxSumDimension = Number.isFinite(dimension.maxSum) ? dimension.maxSum : 999999;
     const minWeight = parseEuropeanNumber(row[10]);
     const maxWeight = parseEuropeanNumber(row[11], 999999);
     const valueRUB = parseValueLimit(row[12]);
@@ -236,10 +226,10 @@ function parseShippingRows(rows) {
       pricePerCubic: 0,
       minWeight,
       maxWeight,
-      maxLength: dimension.maxLength,
-      maxWidth: dimension.maxLength,
-      maxHeight: dimension.maxLength,
-      maxSumDimension: dimension.maxSum,
+      maxLength,
+      maxWidth: maxLength,
+      maxHeight: maxLength,
+      maxSumDimension,
       deliveryTimeMin: time.min,
       deliveryTimeMax: time.max,
       deliveryTime: Math.round((time.min + time.max) / 2),
@@ -250,8 +240,8 @@ function parseShippingRows(rows) {
       billingType,
       volumetricDivisor,
       ozonRating: rating,
-      batteryAllowed: row[7]?.includes("允许") || row[7]?.toLowerCase().includes("allow") || false,
-      liquidAllowed: row[8]?.includes("允许") || row[8]?.toLowerCase().includes("allow") || false,
+      batteryAllowed: isShippingAttributeAllowed(row[7]),
+      liquidAllowed: isShippingAttributeAllowed(row[8]),
     });
   }
 

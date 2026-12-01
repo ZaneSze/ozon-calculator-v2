@@ -1,5 +1,7 @@
 import type { ValueLimitCurrency } from "./currency";
 import type { PricingSettings } from "./ozon-pricing";
+import type { ImportVatSettings } from "./import-vat";
+import type { ExchangeRateMode, ExchangeRates } from "./exchange-rates";
 
 export type FulfillmentMode = "RFBS" | "FBP";
 export type LogisticsMode = "thirdParty" | "OGL";
@@ -117,11 +119,15 @@ export interface CalculationInput {
   
   // 定价参数
   targetPriceRMB: number; // RMB (用户以人民币思维输入售价)
+  pricingTargetMargin?: number; // 智能推荐使用的目标利润率
   pricingSettings?: PricingSettings; // 兼容未保存价格系数的历史配置
   promotionDiscount: number; // 百分比
   
   // 全局设置
-  exchangeRate: number; // 汇率：1 CNY = X RUB (例如 12.0，即1元人民币兑换12卢布)
+  exchangeRate: number; // 计算使用的汇率：1 CNY = X RUB
+  quoteExchangeRate?: number; // 原始报价汇率。回款模拟时仍用它核验人民币货值
+  exchangeRateMode?: ExchangeRateMode;
+  manualExchangeRates?: ExchangeRates;
   withdrawalFee: number; // 百分比
   paymentFee: number; // 支付手续费百分比
   exchangeRateBuffer: number; // 汇率安全缓冲百分比（默认0，用于规避结汇风险）
@@ -135,7 +141,8 @@ export interface CalculationInput {
   multiItemCount: number; // 单单购买数量，默认1
   
   // 税务设置（⚠️ 暂未实现计算逻辑，仅预留字段）
-  taxEnabled: boolean; // 是否开启税务核算
+  importVat?: ImportVatSettings; // Ozon Global 进口增值税场景
+  taxEnabled: boolean; // 是否开启其他税务模拟
   vatRate: number; // 增值税率 (%)
   corporateTaxRate: number; // 企业所得税率 (%)
 }
@@ -155,6 +162,7 @@ export interface CalculationResult {
     packaging: number;
     internationalShipping: number;
     oglServiceFee?: number; // OGL物流平台电子服务费，人民币
+    importVat?: number; // Ozon 代扣进口增值税，人民币
     commission: number;
     cpaCost: number;
     cpcCost: number;
@@ -189,7 +197,7 @@ export interface CalculationResult {
   };
   
   // 物流推荐
-  recommendedShipping: ShippingChannel;
+  recommendedShipping: ShippingChannel | null;
   shippingAlternatives: ShippingChannel[];
   
   // 警告和提示

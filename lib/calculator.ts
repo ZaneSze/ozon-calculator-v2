@@ -23,53 +23,112 @@
 
 import { CalculationInput, CalculationResult, CategoryCommission, CommissionTier, FulfillmentMode, ShippingChannel, UnavailableShippingChannel } from "./types";
 import { calculateShippingCost, parseBillingWeight } from "./data-hub-context";
-import { cnyToRub, rubToCny } from "./currency";
+import { cnyToRub, normalizeRubPerCny, rubToCny } from "./currency";
 import { formatWeightWithKg } from "./weight-format";
 import { calculateOglServiceFee, getLogisticsMode } from "./ogl";
+import { calculateImportVat, compareVatThreshold, importVatBands, type ImportVatInput } from "./import-vat";
+import { getShippingEdgeChecks, getShippingValueRange } from "./shipping-eligibility";
 
-// OGL电子服务费含保底、比例、封顶三个区间，分别与佣金区间求交后反推售价。
-function reverseOglPrice(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channel: ShippingChannel, enforceValueLimits = false): { priceRMB: number; commissionRate: number; error?: string } {
+// 佣金按卢布分取整。用真实查档的边界拆分，可覆盖费率反向跳变及费率表的空档。
+function commissionPriceBands(commission: CategoryCommission, rate: number, mode?: FulfillmentMode) {
+  const starts = getCommissionTiersForMode(commission, mode).flatMap((tier) => [
+    (normalizeTierMin(tier) - 0.005) / rate,
+    (normalizeTierMax(tier) + 0.005) / rate,
+  ]).filter((value) => Number.isFinite(value) && value > 0);
+  const boundaries = [0, ...new Set(starts)].sort((a, b) => a - b);
+  return boundaries.map((min, index) => {
+    const max = boundaries[index + 1] ?? Infinity;
+    const sample = Number.isFinite(max) ? (min + max) / 2 : min + 1;
+    return { min, max, rate: getCommissionRate(commission, sample * rate, mode) };
+  });
+}
+
+function getSettlementValueBounds(channel: ShippingChannel, input: Pick<CalculationInput, "exchangeRate" | "quoteExchangeRate" | "valueLimitCurrency">) {
+  const { currency, min, max } = getShippingValueRange(channel, input.valueLimitCurrency);
+  const scale = currency === "RUB" ? 1 / input.exchangeRate : normalizeRubPerCny(input.quoteExchangeRate ?? input.exchangeRate) / input.exchangeRate;
+  return { min: (min ?? 0) * scale, max: (max ?? Infinity) * scale };
+}
+
+// 佣金、OGL服务费和进口增值税分段计费，逐段求解以处理跨门槛时的利润跳变。
+type ReversePriceResult = { priceRMB: number; commissionRate: number; channelId?: string; netProfit?: number; realizedMargin?: number; error?: string };
+
+function reversePriceByBands(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channel?: ShippingChannel, enforceValueLimits = false, storefrontScale = 100): ReversePriceResult {
   const rate = input.exchangeRate;
-  if (!(rate > 0)) return { priceRMB: 0, commissionRate: 0, error: "OGL需要有效汇率" };
+  if (!Number.isFinite(rate) || rate <= 0) return { priceRMB: 0, commissionRate: 0, error: "反推售价需要有效汇率" };
   const weight = getChargeableWeight(input.length, input.width, input.height, input.weight, channel).chargeable;
-  const transport = calculateShippingCost(channel, weight);
+  const transport = channel ? calculateShippingCost(channel, weight) : 0;
   const returns = calculateReturnCost(input.returnHandling, input.returnRate, input.purchaseCost, input.domesticShipping, transport);
   const variableCpc = input.cpcEnabled && input.cpcBillingMode === "salesPercent" ? normalizePercent(input.cpcSalesPercent) / 100 : 0;
   const fixedCpc = variableCpc > 0 ? 0 : calculateInputCpcCost(input, 0);
   const fixed = normalizeMoney(input.purchaseCost) + normalizeMoney(input.domesticShipping) + normalizeMoney(input.packagingFee) + transport + returns + fixedCpc;
-  const segments = [{ min: 0, max: 750 / rate, fixed: 15 / rate, percent: 0 }, { min: 750 / rate, max: 10000 / rate, fixed: 0, percent: 0.02 }, { min: 10000 / rate, max: Infinity, fixed: 200 / rate, percent: 0 }];
+  const serviceBands = channel && getLogisticsMode(channel) === "OGL"
+    ? [{ min: 0, max: 750 / rate, fixed: 15 / rate, percent: 0 }, { min: 750 / rate, max: 10000 / rate, fixed: 0, percent: 0.02 }, { min: 10000 / rate, max: Infinity, fixed: 200 / rate, percent: 0 }]
+    : [{ min: 0, max: Infinity, fixed: 0, percent: 0 }];
+  const vatBands = importVatBands(input);
+  if (vatBands[0].basis === "missing-rate") {
+    return { priceRMB: 0, commissionRate: 0, error: "请填写欧元兑卢布汇率，或手动选择商品货值范围" };
+  }
+  const value = enforceValueLimits && channel ? getSettlementValueBounds(channel, input) : { min: 0, max: Infinity };
+  const taxCostBase = normalizeMoney(input.purchaseCost) + normalizeMoney(input.domesticShipping) + normalizeMoney(input.packagingFee);
+  const simulatedVat = input.taxEnabled ? normalizePercent(input.vatRate) / 100 : 0;
+  const corporateTax = input.taxEnabled ? normalizePercent(input.corporateTaxRate) / 100 : 0;
+  if (targetMargin > 0 && corporateTax === 1) return { priceRMB: 0, commissionRate: 0, error: "所得税率为 100%，无法达到正利润率" };
+  const preCorporateTarget = targetMargin / (targetMargin > 0 ? 1 - corporateTax : 1) / 100;
+  const otherTaxBands = simulatedVat === 0 ? [{ min: 0, max: Infinity, fixed: 0, percent: 0 }] : [
+    { min: 0, max: taxCostBase, fixed: 0, percent: 0 },
+    { min: taxCostBase, max: Infinity, fixed: -taxCostBase * simulatedVat, percent: simulatedVat },
+  ];
+  // 按可输入的前台人民币分取整，避免反推结果换回前台价后跨入另一档。
+  const priceScale = storefrontScale * rate / normalizeRubPerCny(input.quoteExchangeRate ?? rate);
   let best = Infinity;
   let bestRate = 0;
-  for (const tier of getCommissionTiersForMode(commission, input.fulfillmentMode)) {
+  let bestProfit = 0;
+  let bestMargin = 0;
+  for (const tier of commissionPriceBands(commission, rate, input.fulfillmentMode)) {
     const margin = calculateMarginalContribution(tier.rate, input.withdrawalFee, input.cpaEnabled ? input.cpaRate : 0, input.paymentFee, getInputPlatformProgramRate(input));
-    for (const segment of segments) {
-      const denominator = margin - targetMargin / 100 - variableCpc - segment.percent;
-      if (denominator <= 0) continue;
-      const useRub = input.valueLimitCurrency === "RUB";
-      const valueMin = enforceValueLimits ? (useRub ? (channel.minValueRUB || 0) / rate : channel.minValue || 0) : 0;
-      const valueMax = enforceValueLimits ? (useRub ? (channel.maxValueRUB ?? Infinity) / rate : channel.maxValue ?? Infinity) : Infinity;
-      const lower = Math.max(normalizeTierMin(tier) / rate, segment.min, valueMin);
-      const upper = Math.min(normalizeTierMax(tier) / rate, segment.max, valueMax);
-      const price = Math.ceil((Math.max(lower, (fixed + segment.fixed) / denominator) - Number.EPSILON) * 100) / 100;
-      if (price > upper || price <= 0 || getCommissionRate(commission, cnyToRub(price, rate), input.fulfillmentMode) !== normalizePercent(tier.rate)) continue;
-      const profit = price * margin - fixed - price * variableCpc - calculateOglServiceFee(channel, price, rate);
-      if (profit + 0.000001 < price * targetMargin / 100) continue;
-      if (price < best) { best = price; bestRate = normalizePercent(tier.rate); }
+    for (const service of serviceBands) {
+      for (const vat of vatBands) {
+        for (const otherTax of otherTaxBands) {
+          const denominator = margin - preCorporateTarget - variableCpc - service.percent - vat.rate - otherTax.percent;
+          const lower = Math.max(tier.min, service.min, value.min, vat.minExclusive, otherTax.min);
+          const upper = Math.min(tier.max, service.max, value.max, vat.maxInclusive, otherTax.max);
+          const required = denominator > 0 ? (fixed + service.fixed + vat.fixed + otherTax.fixed) / denominator : lower;
+          const units = Math.max(1, Math.ceil(Math.max(lower, required) * priceScale - 1e-9));
+          for (const tick of [units, units + 1]) {
+            const price = tick / priceScale;
+            if (!Number.isFinite(price) || price >= best || compareVatThreshold(price, upper) > 0) continue;
+            if (compareVatThreshold(price, vat.minExclusive) <= 0 || getCommissionRate(commission, price * rate, input.fulfillmentMode) !== tier.rate) continue;
+            const quote = calculatePriceQuote({ ...input, targetPriceRMB: price }, commission, channel);
+            if (quote.netProfit + 0.0000001 < price * targetMargin / 100) continue;
+            best = price;
+            bestRate = quote.commissionRate;
+            bestProfit = quote.netProfit;
+            bestMargin = quote.profitMargin;
+          }
+        }
+      }
     }
   }
-  return Number.isFinite(best) ? { priceRMB: best, commissionRate: bestRate } : { priceRMB: 0, commissionRate: 0, error: "当前佣金和OGL费用下无法达到目标利润率" };
+  return Number.isFinite(best)
+    ? { priceRMB: best, commissionRate: bestRate, channelId: channel?.id, netProfit: bestProfit, realizedMargin: bestMargin }
+    : { priceRMB: 0, commissionRate: 0, error: "当前成本与费率下无法达到目标利润率" };
 }
 
-function reverseOglAcrossGroups(targetMargin: number, input: CalculationInput, commission: CategoryCommission, selected: ShippingChannel, channels?: ShippingChannel[]) {
-  if (!channels) return reverseOglPrice(targetMargin, input, commission, selected);
-  let best: { priceRMB: number; commissionRate: number; error?: string } = { priceRMB: 0, commissionRate: 0, error: "当前OGL发运方式没有满足目标利润率及货值区间的评分组" };
+function needsImportVatPricing(input: CalculationInput) {
+  return importVatBands(input).some((band) => band.rate > 0 || band.basis === "missing-rate");
+}
+
+function reverseAcrossChannels(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channels: ShippingChannel[]) {
+  if (importVatBands(input)[0].basis === "missing-rate") return reversePriceByBands(targetMargin, input, commission);
+  let best: ReversePriceResult = { priceRMB: 0, commissionRate: 0, error: "没有同时满足物流限制和目标利润率的渠道" };
   for (const channel of channels) {
-    if (getLogisticsMode(channel) !== "OGL" || channel.serviceLevel !== selected.serviceLevel) continue;
     if (input.hasBattery && !channel.batteryAllowed || input.hasLiquid && !channel.liquidAllowed) continue;
     const weight = getChargeableWeight(input.length, input.width, input.height, input.weight, channel).chargeable;
-    if (input.weight < channel.minWeight || input.weight > channel.maxWeight || weight > channel.maxWeight) continue;
+    const minWeight = normalizeShippingLimit(channel.minWeight) ?? 0;
+    const maxWeight = normalizeShippingLimit(channel.maxWeight) ?? Infinity;
+    if (input.weight < minWeight || input.weight > maxWeight || weight > maxWeight) continue;
     if (detectShippingDimensionLimits(input.length, input.width, input.height, channel).some(limit => limit.current > limit.limit)) continue;
-    const solved = reverseOglPrice(targetMargin, input, commission, channel, true);
+    const solved = reversePriceByBands(targetMargin, input, commission, channel, true);
     if (!solved.error && (best.error || solved.priceRMB < best.priceRMB)) best = solved;
   }
   return best;
@@ -159,7 +218,8 @@ export function getCommissionTiersForMode(
 
 export function normalizeCommissionPriceRUB(priceRUB: number): number {
   if (!Number.isFinite(priceRUB)) return 0;
-  return Math.round((priceRUB + Number.EPSILON) * 100) / 100;
+  const kopecks = priceRUB * 100;
+  return Math.round(kopecks + Math.abs(kopecks) * Number.EPSILON * 2) / 100;
 }
 
 export function getCommissionTierForPrice(
@@ -364,7 +424,8 @@ export function calculateMarginalContribution(
   const W = normalizePercent(withdrawalFee) / 100;
   const Acpa = normalizePercent(cpaRate) / 100;
   const Pfee = normalizePercent(paymentFee) / 100;
-  const platformProgramFee = normalizePercent(starPlanRate) / 100;
+  // 星星计划和 Premium 分别封顶后相加，总扣点仍可超过 100%。
+  const platformProgramFee = normalizePercent(starPlanRate, 200) / 100;
   return (1 - C) * (1 - W) - Acpa - Pfee - platformProgramFee;
 }
 
@@ -420,115 +481,16 @@ export function reversePriceFromMargin(
   commission: CategoryCommission,
   shippingChannel: ShippingChannel | undefined,
   shippingChannels?: ShippingChannel[]
-): { priceRMB: number; commissionRate: number; error?: string } {
-  if (shippingChannel && getLogisticsMode(shippingChannel) === "OGL") return reverseOglAcrossGroups(normalizeTargetMarginPercent(targetMarginPercent), input, commission, shippingChannel, shippingChannels);
-  
-  const safeTargetMarginPercent = normalizeTargetMarginPercent(targetMarginPercent);
-  const T_m = safeTargetMarginPercent / 100;
-  const variableCpcRate =
-    input.cpcEnabled && (input.cpcBillingMode || "bidCvr") === "salesPercent"
-      ? normalizePercent(input.cpcSalesPercent || 0) / 100
-      : 0;
-  const platformProgramRate = getInputPlatformProgramRate(input);
-  
-  // 1. 计算不依赖售价的固定成本部分
-  const purchaseCost = normalizeMoney(input.purchaseCost);
-  const domesticShipping = normalizeMoney(input.domesticShipping);
-  const packagingFee = normalizeMoney(input.packagingFee);
-  
-  // 体积重（使用渠道的除数和计费类型）
-  const { chargeable: chargeableWeight } = getChargeableWeight(input.length, input.width, input.height, input.weight, shippingChannel);
-  const baseShippingCost = shippingChannel ? calculateShippingCost(shippingChannel, chargeableWeight) : 0;
-  
-  // 退货成本（需要国际运费）
-  const calcReturnCost = (internationalShipping: number) => {
-    return calculateReturnCost(input.returnHandling, input.returnRate, purchaseCost, domesticShipping, internationalShipping);
-  };
-  
-  // 2. 迭代算法
-  let currentPriceRMB = input.targetPriceRMB || 100; // 初始猜测
-  let lastPriceRMB = 0;
-  let iteration = 0;
-  const MAX_ITERATIONS = 5;
-  
-  while (iteration < MAX_ITERATIONS && Math.abs(currentPriceRMB - lastPriceRMB) > 0.01) {
-    lastPriceRMB = currentPriceRMB;
-    
-    // 用当前售价计算 P_rub 和佣金率
-    const priceRUB = cnyToRub(currentPriceRMB, input.exchangeRate);
-    const commissionRate = getCommissionRate(commission, priceRUB, input.fulfillmentMode || "RFBS");
-    
-    // 计算边际贡献率 M
-    const cpaRateForM = input.cpaEnabled ? input.cpaRate : 0;
-    const M = calculateMarginalContribution(commissionRate, input.withdrawalFee, cpaRateForM, input.paymentFee, platformProgramRate);
-    
-    // 熔断检测：销售额比例 CPC 会占用利润率空间，必须进入反推分母。
-    const denominator = M - T_m - variableCpcRate;
-    if (denominator <= 0) {
-      return {
-        priceRMB: 0,
-        commissionRate,
-        error: `目标利润率过高！当前佣金${commissionRate}%、广告率${cpaRateForM}%、CPC销售额占比${(variableCpcRate * 100).toFixed(1)}%、平台项目扣点${platformProgramRate.toFixed(1)}%、提现手续费${input.withdrawalFee}%、支付手续费${input.paymentFee || 0}%已占据过多空间，最大可实现利润率为 ${((M - variableCpcRate) * 100).toFixed(1)}%`
-      };
-    }
-    
-    // 计算国际运费
-    const internationalShipping = shippingChannel ? calculateShippingCost(shippingChannel, chargeableWeight) : 0;
-    
-    // 计算退货成本
-    const returnCost = calcReturnCost(internationalShipping);
-    
-    // 固定 CPC 进入固定成本；销售额比例 CPC 已进入分母，避免反推价偏低。
-    const cpcCost = variableCpcRate > 0 ? 0 : calculateInputCpcCost(input, currentPriceRMB);
-    
-    // 计算总固定成本 F_total
-    const F_total = purchaseCost + domesticShipping + packagingFee + internationalShipping + cpcCost + returnCost;
-    
-    // 逆向公式：P_rmb = F_total / (M - T_m - CPC销售额占比)
-    currentPriceRMB = F_total / denominator;
-    
-    // 边界保护
-    if (!isFinite(currentPriceRMB) || currentPriceRMB < 0) {
-      return {
-        priceRMB: 0,
-        commissionRate,
-        error: "计算异常：无法推演出合法售价"
-      };
-    }
-    
-    iteration++;
+): ReversePriceResult {
+  const margin = normalizeTargetMarginPercent(targetMarginPercent);
+  if (shippingChannels && !shippingChannel) {
+    return reverseAcrossChannels(margin, input, commission, shippingChannels);
   }
-  
-  // 3. 最终验证：新售价对应的佣金阶梯是否匹配
-  const finalPriceRUB = cnyToRub(currentPriceRMB, input.exchangeRate);
-  const finalCommissionRate = getCommissionRate(commission, finalPriceRUB, input.fulfillmentMode || "RFBS");
-  
-  // 验证是否跨阶梯（如果跨阶梯，需要再迭代一次）
-  const validation = validatePriceForTier(currentPriceRMB, input.exchangeRate, commission, input.fulfillmentMode || "RFBS");
-  if (!validation.valid) {
-    // 跨阶梯了，再迭代一轮
-    const M = calculateMarginalContribution(finalCommissionRate, input.withdrawalFee, input.cpaEnabled ? input.cpaRate : 0, input.paymentFee, platformProgramRate);
-    const denominator = M - T_m - variableCpcRate;
-    if (denominator <= 0) {
-      return {
-        priceRMB: 0,
-        commissionRate: finalCommissionRate,
-        error: `目标利润率过高！最大可实现利润率为 ${((M - variableCpcRate) * 100).toFixed(1)}%`
-      };
-    }
-    
-    const internationalShipping = shippingChannel ? calculateShippingCost(shippingChannel, chargeableWeight) : 0;
-    const returnCost = calcReturnCost(internationalShipping);
-    const cpcCost = variableCpcRate > 0 ? 0 : calculateInputCpcCost(input, currentPriceRMB);
-    const F_total = purchaseCost + domesticShipping + packagingFee + internationalShipping + cpcCost + returnCost;
-    currentPriceRMB = F_total / denominator;
+  if (shippingChannels && shippingChannel && getLogisticsMode(shippingChannel) === "OGL") {
+    const groups = shippingChannels.filter((channel) => getLogisticsMode(channel) === "OGL" && channel.serviceLevel === shippingChannel.serviceLevel);
+    return reverseAcrossChannels(margin, input, commission, groups);
   }
-  
-  return {
-    priceRMB: Math.ceil((currentPriceRMB - Number.EPSILON) * 100) / 100,
-    commissionRate: finalCommissionRate,
-    error: undefined
-  };
+  return reversePriceByBands(margin, input, commission, shippingChannel, Boolean(shippingChannels));
 }
 
 /**
@@ -575,6 +537,9 @@ export function calculateSixTierPricing(
   description: string;
   color: string;
   disabled: boolean;
+  channelId?: string;
+  netProfit?: number;
+  realizedMargin?: number;
   error?: string;
 }> {
   // 六个固定利润率锚点
@@ -587,174 +552,17 @@ export function calculateSixTierPricing(
     { label: "极限价", profitMargin: 45, description: "测试溢价", color: "purple" },
   ];
 
-  // 🔹 计算固定成本
-  const purchaseCost = normalizeMoney(input.purchaseCost);
-  const domesticShipping = normalizeMoney(input.domesticShipping);
-  const packagingFee = normalizeMoney(input.packagingFee);
-  
-  // 体积重（使用渠道的除数和计费类型）
-  const { chargeable } = getChargeableWeight(input.length, input.width, input.height, input.weight, shippingChannel);
-  const internationalShipping = shippingChannel ? calculateShippingCost(shippingChannel, chargeable) : 0;
-  
-  // 退货成本
-  const returnCost = calculateReturnCost(input.returnHandling, input.returnRate, purchaseCost, domesticShipping, internationalShipping);
-  
-  // 🔹 固定成本基底：销售额比例 CPC 会随每个试算售价变化，因此在迭代内补入。
-  const baseFixedCost = purchaseCost + domesticShipping + packagingFee + internationalShipping + returnCost;
-  
-  // 🔹 安全校验：汇率和固定成本
-  const exchangeRate = parseFiniteNumber(input.exchangeRate, 12);
-  const fixedCost = parseFiniteNumber(baseFixedCost, 0);
-  const withdrawalFee = parseFiniteNumber(input.withdrawalFee, 1.5);
-  const paymentFee = parseFiniteNumber(input.paymentFee, 0);
-  const cpaRate = input.cpaEnabled ? parseFiniteNumber(input.cpaRate, 0) : 0;
-  const platformProgramRate = getInputPlatformProgramRate(input);
-  const variableCpcRate =
-    input.cpcEnabled && (input.cpcBillingMode || "bidCvr") === "salesPercent"
-      ? normalizePercent(input.cpcSalesPercent || 0) / 100
-      : 0;
-
   return anchors.map((anchor) => {
-    if (shippingChannel && getLogisticsMode(shippingChannel) === "OGL") {
-      const solved = reverseOglAcrossGroups(anchor.profitMargin, input, commission, shippingChannel, shippingChannels);
-      return { ...anchor, priceRMB: solved.priceRMB, priceRUB: cnyToRub(solved.priceRMB, exchangeRate), disabled: Boolean(solved.error), error: solved.error };
-    }
-    const T_m = anchor.profitMargin / 100; // 转换为小数
-    
-    // 🔹 使用迭代算法求解
-    let currentPriceRMB = 100; // 初始猜测值
-    let lastPriceRMB = 0;
-    let iteration = 0;
-    const MAX_ITERATIONS = 10;
-    let finalCommissionRate = 0;
-    let finalM = 0;
-    let converged = false;
-    
-    while (iteration < MAX_ITERATIONS && !converged) {
-      lastPriceRMB = currentPriceRMB;
-      
-      // 1. 根据当前售价计算 P_rub
-      const priceRUB = cnyToRub(currentPriceRMB, exchangeRate);
-      
-      // 2. 🔹 根据 P_rub 匹配佣金率（核心修复点）
-      const commissionRate = getCommissionRate(commission, priceRUB, input.fulfillmentMode || "RFBS");
-      finalCommissionRate = commissionRate;
-      
-      // 3. 计算边际贡献率 M
-      const M = calculateMarginalContribution(commissionRate, withdrawalFee, cpaRate, paymentFee, platformProgramRate);
-      finalM = M;
-      
-      // 4. 检查分母：销售额比例 CPC 占用利润率空间，必须进入分母。
-      const denominator = M - T_m - variableCpcRate;
-      
-      if (denominator <= 0) {
-        break;
-      }
-      
-      // 5. 逆向公式计算新的售价
-      const cpcCost = variableCpcRate > 0 ? 0 : calculateInputCpcCost(input, currentPriceRMB);
-      const newPriceRMB = (fixedCost + cpcCost) / denominator;
-      
-      // 🔹 安全校验：检查计算结果是否合法
-      if (!isFinite(newPriceRMB) || isNaN(newPriceRMB) || newPriceRMB <= 0) {
-        break;
-      }
-      
-      currentPriceRMB = newPriceRMB;
-      
-      // 检查是否收敛
-      if (Math.abs(currentPriceRMB - lastPriceRMB) < 0.01) {
-        converged = true;
-      }
-      
-      iteration++;
-    }
-    
-    // 🔹 计算最终卢布价格（确保数值合法）
-    let finalPriceRUB = 0;
-    let finalPriceRMB = 0;
-    
-    if (converged && isFinite(currentPriceRMB) && currentPriceRMB > 0) {
-      const cpcCostForPrice = (priceRMB: number) =>
-        variableCpcRate > 0 ? priceRMB * variableCpcRate : calculateInputCpcCost(input, priceRMB);
-      const marginForPrice = (priceRMB: number) => {
-        const rate = getCommissionRate(commission, cnyToRub(priceRMB, exchangeRate), input.fulfillmentMode || "RFBS");
-        const M = calculateMarginalContribution(rate, withdrawalFee, cpaRate, paymentFee, platformProgramRate);
-        return priceRMB > 0
-          ? (calculateNetProfit(priceRMB, M, fixedCost + cpcCostForPrice(priceRMB)) / priceRMB) * 100
-          : -Infinity;
-      };
-      const floorPriceRMB = Math.floor((currentPriceRMB + Number.EPSILON) * 100) / 100;
-      const ceilPriceRMB = Math.ceil((currentPriceRMB - Number.EPSILON) * 100) / 100;
-      let selectedPriceRMB = marginForPrice(floorPriceRMB) + 0.0001 >= anchor.profitMargin ? floorPriceRMB : ceilPriceRMB;
-
-      if (marginForPrice(selectedPriceRMB) + 0.0001 < anchor.profitMargin) {
-        let highPriceRMB = Math.max(selectedPriceRMB + 0.01, selectedPriceRMB * 1.1);
-        let guard = 0;
-        while (
-          marginForPrice(highPriceRMB) + 0.0001 < anchor.profitMargin &&
-          highPriceRMB < 1_000_000 &&
-          guard < 40
-        ) {
-          highPriceRMB *= 1.5;
-          guard++;
-        }
-
-        if (marginForPrice(highPriceRMB) + 0.0001 >= anchor.profitMargin) {
-          let lowPriceRMB = selectedPriceRMB;
-          for (let index = 0; index < 40; index++) {
-            const midPriceRMB = (lowPriceRMB + highPriceRMB) / 2;
-            if (marginForPrice(midPriceRMB) + 0.0001 >= anchor.profitMargin) {
-              highPriceRMB = midPriceRMB;
-            } else {
-              lowPriceRMB = midPriceRMB;
-            }
-          }
-
-          selectedPriceRMB = Math.ceil((highPriceRMB - Number.EPSILON) * 100) / 100;
-          guard = 0;
-          while (marginForPrice(selectedPriceRMB) + 0.0001 < anchor.profitMargin && guard < 100) {
-            selectedPriceRMB = Math.round((selectedPriceRMB + 0.01) * 100) / 100;
-            guard++;
-          }
-        } else {
-          converged = false;
-        }
-      }
-
-      if (converged) {
-        finalPriceRMB = selectedPriceRMB;
-        finalPriceRUB = parseFloat(cnyToRub(finalPriceRMB, exchangeRate).toFixed(0));
-        finalCommissionRate = getCommissionRate(commission, cnyToRub(finalPriceRMB, exchangeRate), input.fulfillmentMode || "RFBS");
-        finalM = calculateMarginalContribution(finalCommissionRate, withdrawalFee, cpaRate, paymentFee, platformProgramRate);
-      }
-    }
-    
-    // 🔹 判断是否合法
-    const disabled = !converged || finalPriceRMB <= 0 || finalM - variableCpcRate <= T_m || isNaN(finalPriceRUB) || finalPriceRUB === 0;
-    let error: string | undefined;
-    
-    if (disabled) {
-      if (finalM - variableCpcRate <= T_m && finalM > 0) {
-        error = `目标利润率过高！最大可实现 ${((finalM - variableCpcRate) * 100).toFixed(1)}%`;
-      } else if (!converged) {
-        error = "计算未收敛";
-      } else if (finalPriceRMB <= 0) {
-        error = "计算结果非正数";
-      } else {
-        error = "空间不足";
-      }
-    }
-
+    const solved = reversePriceFromMargin(anchor.profitMargin, input, commission, shippingChannel, shippingChannels);
     return {
-      label: anchor.label,
-      profitMargin: anchor.profitMargin,
-      priceRMB: finalPriceRMB,
-      priceRUB: finalPriceRUB,
-      description: anchor.description,
-      color: anchor.color,
-      disabled,
-      error: disabled ? error : undefined,
+      ...anchor,
+      priceRMB: solved.priceRMB,
+      priceRUB: cnyToRub(solved.priceRMB, input.exchangeRate),
+      disabled: Boolean(solved.error),
+      channelId: solved.channelId,
+      netProfit: solved.netProfit,
+      realizedMargin: solved.realizedMargin,
+      error: solved.error,
     };
   });
 }
@@ -892,7 +700,8 @@ export function calculateExchangeRateStressTest(
   cpcSalesPercent: number = 0,
   starPlanRate: number = 0,
   fulfillmentMode: FulfillmentMode = "RFBS",
-  shippingChannel?: ShippingChannel
+  shippingChannel?: ShippingChannel,
+  importVat?: ImportVatInput["importVat"]
 ): {
   at5PercentDrop: number;
   at10PercentDrop: number;
@@ -927,9 +736,9 @@ export function calculateExchangeRateStressTest(
     // 计算新的边际贡献率
     const M = calculateMarginalContribution(newCommissionRate, wFee, cRate, pFee, starPlanRate);
     
-    if (M <= 0) return -Infinity;
     // 🔹 口径：exchangeRate 越高，固定卢布售价折回人民币越少
-    return calculateNetProfit(newPriceRMB, M, fCost + newPriceRMB * cpcRate + calculateOglServiceFee(shippingChannel, newPriceRMB, newExchangeRate));
+    const vat = calculateImportVat({ importVat, exchangeRate: newExchangeRate }, newPriceRMB).amount;
+    return calculateNetProfit(newPriceRMB, M, fCost + newPriceRMB * cpcRate + calculateOglServiceFee(shippingChannel, newPriceRMB, newExchangeRate) + vat);
   };
 
   // 回款汇率恶化 5%（1 CNY = N RUB 中的 N 上升 5%）
@@ -942,14 +751,19 @@ export function calculateExchangeRateStressTest(
   let zeroProfitRate = 0;
   
   // 🔹 计算当前利润
-  const currentProfit = currentM > 0 ? calculateNetProfit(pRMB, currentM, fCost + pRMB * cpcRate + calculateOglServiceFee(shippingChannel, pRMB, safeExchangeRate)) : -fCost;
+  const currentProfit = calcProfitAtExchangeRate(safeExchangeRate);
   
   if (currentM > 0 && priceRUB > 0 && currentProfit > 0) {
     // 在当前佣金阶梯下的 0 利润汇率
     // 利润 = (P_rub / E) × M - F_total = 0
     // E = P_rub × M / F_total
     const serviceFeeRUB = calculateOglServiceFee(shippingChannel, pRMB, safeExchangeRate) * safeExchangeRate;
-    zeroProfitRate = fCost > 0 && currentM > cpcRate ? (priceRUB * (currentM - cpcRate) - serviceFeeRUB) / fCost : 0;
+    const vatBands = importVatBands({ importVat, exchangeRate: safeExchangeRate });
+    const vat = vatBands.find((band) => pRMB <= band.maxInclusive) ?? vatBands[0];
+    const fixedWithDutyTax = fCost + vat.fixed;
+    zeroProfitRate = fixedWithDutyTax > 0 && currentM > cpcRate + vat.rate
+      ? (priceRUB * (currentM - cpcRate - vat.rate) - serviceFeeRUB) / fixedWithDutyTax
+      : 0;
     
     // 验证该汇率对应的佣金阶梯是否一致
     if (zeroProfitRate > 0) {
@@ -1019,7 +833,8 @@ export function calculateProfitCurve(
   cpcSalesPercent: number = 0,
   starPlanRate: number = 0,
   fulfillmentMode: FulfillmentMode = "RFBS",
-  shippingChannel?: ShippingChannel
+  shippingChannel?: ShippingChannel,
+  importVat?: ImportVatInput["importVat"]
 ): { priceRMB: number; priceRUB: number; profit: number; commissionRate: number }[] {
   const safeExchangeRate = parseFiniteNumber(exchangeRate, 12) > 0 ? parseFiniteNumber(exchangeRate, 12) : 12;
   const safeWithdrawalFee = normalizeNonNegativePercent(withdrawalFee);
@@ -1032,8 +847,9 @@ export function calculateProfitCurve(
     const priceRUB = cnyToRub(priceRMB, safeExchangeRate);
     const rate = getCommissionRate(commission, priceRUB, fulfillmentMode);
     const M = calculateMarginalContribution(rate, safeWithdrawalFee, safeCpaRate, safePaymentFee, starPlanRate);
-    const dynamicCpcCost = priceRMB * cpcRate + calculateOglServiceFee(shippingChannel, priceRMB, safeExchangeRate);
-    const profit = M > 0 ? calculateNetProfit(priceRMB, M, safeTotalFixedCost + dynamicCpcCost) : -(safeTotalFixedCost + dynamicCpcCost);
+    const variableCost = priceRMB * cpcRate + calculateOglServiceFee(shippingChannel, priceRMB, safeExchangeRate)
+      + calculateImportVat({ importVat, exchangeRate: safeExchangeRate }, priceRMB).amount;
+    const profit = calculateNetProfit(priceRMB, M, safeTotalFixedCost + variableCost);
     return { priceRMB, priceRUB, profit, commissionRate: rate };
   });
 }
@@ -1048,52 +864,14 @@ export function calculateMultiItemProfit(
   commission: CategoryCommission
 ): { profitPerItem: number; totalProfit: number; profitMargin: number } {
   const normalizedItemCount = Math.max(1, Math.floor(Number.isFinite(itemCount) ? itemCount : 1));
-  const priceRMB = normalizeMoney(input.targetPriceRMB);
-  const exchangeRate = parseFiniteNumber(input.exchangeRate, 12) > 0 ? parseFiniteNumber(input.exchangeRate, 12) : 12;
   const chargeableWeight = getChargeableWeight(input.length, input.width, input.height, input.weight, shippingChannel).chargeable;
-  const totalWeight = chargeableWeight * normalizedItemCount;
-  const totalShippingCost = calculateShippingCost(shippingChannel, totalWeight);
-  const shippingPerItem = totalShippingCost / normalizedItemCount;
-
-  const returnCost = calculateReturnCost(
-    input.returnHandling,
-    input.returnRate,
-    input.purchaseCost,
-    input.domesticShipping,
-    shippingPerItem
-  );
-
-  const cpcCost = calculateInputCpcCost({ ...input, targetPriceRMB: priceRMB, exchangeRate }, priceRMB);
-
-  const purchaseCost = normalizeMoney(input.purchaseCost);
-  const domesticShipping = normalizeMoney(input.domesticShipping);
-  const packagingFee = normalizeMoney(input.packagingFee);
-  const oglServiceFee = calculateOglServiceFee(shippingChannel, priceRMB * normalizedItemCount, exchangeRate) / normalizedItemCount;
-  const totalFixedCost = purchaseCost + domesticShipping + packagingFee + shippingPerItem + cpcCost + returnCost + oglServiceFee;
-
-  const priceRUB = cnyToRub(priceRMB, exchangeRate);
-  const commissionRate = getCommissionRate(commission, priceRUB, input.fulfillmentMode || "RFBS");
-  const M = calculateMarginalContribution(commissionRate, input.withdrawalFee, input.cpaEnabled ? input.cpaRate : 0, input.paymentFee, getInputPlatformProgramRate(input));
-
-  if (M <= 0) {
-    const profitPerItem = -totalFixedCost;
-    return { profitPerItem, totalProfit: profitPerItem * normalizedItemCount, profitMargin: priceRMB > 0 ? (profitPerItem / priceRMB) * 100 : 0 };
-  }
-
-  const profitPerItem = calculateNetProfit(priceRMB, M, totalFixedCost);
-  const totalProfit = profitPerItem * normalizedItemCount;
-  const revenue = priceRMB * normalizedItemCount;
-  const profitMargin = revenue > 0 ? (totalProfit / revenue) * 100 : 0;
-
-  // 🔹 税务模拟（仅影响税后口径）
-  const taxes = calculateTaxSimulation(input, profitPerItem);
-  if (taxes.enabled) {
-    const afterTaxPerItem = taxes.afterTaxNetProfit;
-    const afterTaxTotal = afterTaxPerItem * normalizedItemCount;
-    return { profitPerItem: afterTaxPerItem, totalProfit: afterTaxTotal, profitMargin: revenue > 0 ? (afterTaxTotal / revenue) * 100 : 0 };
-  }
-
-  return { profitPerItem, totalProfit, profitMargin };
+  const transportPerItem = calculateShippingCost(shippingChannel, chargeableWeight * normalizedItemCount) / normalizedItemCount;
+  const quote = calculatePriceQuote(input, commission, shippingChannel, { itemCount: normalizedItemCount, transportPerItem });
+  return {
+    profitPerItem: quote.netProfit,
+    totalProfit: quote.netProfit * normalizedItemCount,
+    profitMargin: quote.profitMargin,
+  };
 }
 
 /**
@@ -1368,8 +1146,7 @@ export function detectCommissionTierBoundary(
 }
 
 /**
- * 物流阶梯优化建议
- * 检测包裹是否接近下一运费阶梯
+ * 按每克运费估算可节省的运费，固定费不随减重变化。
  * 
  * 返回：优化建议或 null
  */
@@ -1391,23 +1168,15 @@ export function detectShippingWeightBoundary(
     return { isNearBoundary: false };
   }
   
-  // 检测是否距离更轻档位不足 10% 或 50g
-  const threshold = Math.min(safeChargeableWeight * 0.1, 50);
-  
-  // 这里简化处理：假设每减少 50g 可以节省一定费用
-  // 实际应该查询物流表的阶梯定价
-  const weightToReduce = safeChargeableWeight % 50;
-  
-  if (weightToReduce > 0 && weightToReduce <= threshold) {
-    // 计算节省的费用（简化计算）
-    const pricePerKg = normalizeMoney(shippingChannel.pricePerKg || 65);
-    const costPerGram = pricePerKg / 1000;
-    const costSaving = weightToReduce * costPerGram;
+  const minWeight = normalizeShippingLimit(shippingChannel.minWeight) ?? 0;
+  const weightToReduce = Math.floor(Math.min(safeChargeableWeight * 0.1, 50, safeChargeableWeight - minWeight));
+  if (weightToReduce > 0) {
+    const costSaving = weightToReduce * normalizeMoney(shippingChannel.varFeePerGram);
     
     if (costSaving > 0.5) { // 只有节省超过 0.5 元才提示
       return {
         isNearBoundary: true,
-        suggestion: `⚠️ 边际提醒：包裹减重 ${formatWeightWithKg(weightToReduce)} 即可进入下一运费阶梯，每单节省 ¥${costSaving.toFixed(2)}`,
+        suggestion: `计费重若减少 ${formatWeightWithKg(weightToReduce)}，按当前渠道每克费率预计节省 ¥${costSaving.toFixed(2)}`,
         weightToReduce,
         costSaving
       };
@@ -1447,61 +1216,18 @@ export function detectShippingDimensionLimits(
   const safeLength = normalizeMoney(length);
   const safeWidth = normalizeMoney(width);
   const safeHeight = normalizeMoney(height);
-  const productDims = [safeLength, safeWidth, safeHeight].filter((value) => value > 0).sort((a, b) => b - a);
-  const channelDims = [
-    normalizeShippingLimit(shippingChannel.maxLength),
-    normalizeShippingLimit(shippingChannel.maxWidth),
-    normalizeShippingLimit(shippingChannel.maxHeight),
-  ];
+  const checks = getShippingEdgeChecks(safeLength, safeWidth, safeHeight, shippingChannel);
+  const outside = checks.find(({ current, limit }) => current > limit);
+  const near = outside ?? checks.find(({ current, limit }) => current >= limit * 0.95);
+  if (near) warnings.push({
+    type: "longEdge",
+    current: near.current,
+    limit: near.limit,
+    warning: outside
+      ? '🚫 ' + near.label + '超出物流限制！当前 ' + near.current + ' cm，最大 ' + near.limit + ' cm'
+      : '⚠️ ' + near.label + '接近物流限制 (' + near.current + '/' + near.limit + ' cm)',
+  });
 
-  if (productDims.length === 3 && channelDims.every((limit) => limit !== undefined)) {
-    const sortedChannelDims = (channelDims as number[]).sort((a, b) => b - a);
-    const checks = [
-      { label: "长边", current: productDims[0], limit: sortedChannelDims[0] },
-      { label: "中间边", current: productDims[1], limit: sortedChannelDims[1] },
-      { label: "短边", current: productDims[2], limit: sortedChannelDims[2] },
-    ];
-
-    const exceeded = checks.find((check) => check.current > check.limit);
-    if (exceeded) {
-      warnings.push({
-        type: 'longEdge',
-        current: exceeded.current,
-        limit: exceeded.limit,
-        warning: `🚫 ${exceeded.label}超出物流限制！当前 ${exceeded.current} cm，最大 ${exceeded.limit} cm`
-      });
-    } else {
-      const nearLimit = checks.find((check) => check.current >= check.limit * 0.95);
-      if (nearLimit) {
-        warnings.push({
-          type: 'longEdge',
-          current: nearLimit.current,
-          limit: nearLimit.limit,
-          warning: `⚠️ ${nearLimit.label}接近物流限制 (${nearLimit.current}/${nearLimit.limit} cm)`
-        });
-      }
-    }
-  } else {
-    const longEdge = productDims[0] || 0;
-    const maxLongEdge = Math.max(...channelDims.filter((limit): limit is number => limit !== undefined));
-    if (Number.isFinite(maxLongEdge) && maxLongEdge > 0 && longEdge > 0 && longEdge >= maxLongEdge * 0.95 && longEdge <= maxLongEdge) {
-      warnings.push({
-        type: 'longEdge',
-        current: longEdge,
-        limit: maxLongEdge,
-        warning: `⚠️ 长边接近物流限制 (${longEdge}/${maxLongEdge} cm)`
-      });
-    }
-    if (Number.isFinite(maxLongEdge) && maxLongEdge > 0 && longEdge > maxLongEdge) {
-      warnings.push({
-        type: 'longEdge',
-        current: longEdge,
-        limit: maxLongEdge,
-        warning: `🚫 长边超出物流限制！当前 ${longEdge} cm，最大 ${maxLongEdge} cm`
-      });
-    }
-  }
-  
   // 检测边长总和
   const sumDimension = safeLength + safeWidth + safeHeight;
   const maxSumDimension = normalizeShippingLimit(shippingChannel.maxSumDimension);
@@ -1526,6 +1252,92 @@ export function detectShippingDimensionLimits(
   
   return warnings;
 }
+
+/** 按实际费用逐项核算，供主结果、场景和反推回算共用。 */
+export function calculatePriceQuote(
+  input: CalculationInput,
+  commission?: CategoryCommission | null,
+  channel?: ShippingChannel | null,
+  parcel?: { transportPerItem: number; itemCount: number }
+) {
+  const activeCommission = commission ?? {
+    primaryCategory: input.primaryCategory,
+    secondaryCategory: input.secondaryCategory,
+    tiers: [
+      { min: 0, max: 1500, rate: 12 },
+      { min: 1500.01, max: 5000, rate: 15 },
+      { min: 5000.01, max: Infinity, rate: 18 },
+    ],
+  };
+  const priceRMB = normalizeMoney(input.targetPriceRMB);
+  const rate = normalizeRubPerCny(input.exchangeRate);
+  const priceRUB = cnyToRub(priceRMB, rate);
+  const commissionRate = getCommissionRate(activeCommission, priceRUB, input.fulfillmentMode);
+  const purchase = normalizeMoney(input.purchaseCost);
+  const domesticShipping = normalizeMoney(input.domesticShipping);
+  const packaging = normalizeMoney(input.packagingFee);
+  const weight = getChargeableWeight(input.length, input.width, input.height, input.weight, channel ?? undefined);
+  const internationalShipping = parcel?.transportPerItem ?? (channel ? calculateShippingCost(channel, weight.chargeable) : 0);
+  const count = parcel?.itemCount ?? 1;
+  const orderPriceRMB = priceRMB * count;
+  const oglServiceFee = calculateOglServiceFee(channel, orderPriceRMB, rate) / count;
+  const importVat = calculateImportVat({ ...input, exchangeRate: rate }, orderPriceRMB);
+  const costsBeforeTax = {
+    purchase,
+    domesticShipping,
+    packaging,
+    internationalShipping,
+    oglServiceFee,
+    importVat: importVat.amount / count,
+    commission: priceRMB * commissionRate / 100,
+    cpaCost: calculateCpaCost(input.cpaEnabled, input.cpaRate, priceRMB),
+    cpcCost: calculateInputCpcCost({ ...input, exchangeRate: rate }, priceRMB),
+    returnCost: calculateReturnCost(input.returnHandling, input.returnRate, purchase, domesticShipping, internationalShipping),
+    withdrawalFee: priceRMB * (1 - commissionRate / 100) * normalizePercent(input.withdrawalFee) / 100,
+    paymentFee: priceRMB * normalizePercent(input.paymentFee) / 100,
+    starPlanFee: priceRMB * getInputStarPlanRate(input) / 100,
+    ozonPremiumFee: priceRMB * getInputOzonPremiumRate(input) / 100,
+  };
+  const costBeforeTax = Object.values(costsBeforeTax).reduce((total, fee) => total + fee, 0);
+  const taxes = calculateTaxSimulation(input, priceRMB - costBeforeTax);
+  const total = costBeforeTax + taxes.vatPayable + taxes.corporateTax;
+  const netProfit = taxes.afterTaxNetProfit;
+  return {
+    costs: { ...costsBeforeTax, total },
+    netProfit,
+    roi: total > 0 ? netProfit / total * 100 : 0,
+    profitMargin: taxes.afterTaxProfitMargin,
+    taxes,
+    importVat,
+    commissionRate,
+    activeCommission,
+    priceRMB,
+    priceRUB,
+  };
+}
+
+/** 卢布前台售价保持不变，按新回款汇率重算所有卢布计费项及税费。 */
+export function calculateSettlementScenario(input: CalculationInput, commission: CategoryCommission | undefined, channel: ShippingChannel | null, exchangeRate: number) {
+  const priceRUB = cnyToRub(input.targetPriceRMB, input.exchangeRate);
+  const quote = calculatePriceQuote({ ...input, exchangeRate, targetPriceRMB: rubToCny(priceRUB, exchangeRate) }, commission, channel);
+  return { exchangeRate, priceRMB: quote.priceRMB, profit: quote.netProfit, commissionRate: quote.commissionRate };
+}
+
+export function findBreakEvenSettlementRate(input: CalculationInput, commission: CategoryCommission | undefined, channel: ShippingChannel | null): number | null {
+  const profitAt = (rate: number) => calculateSettlementScenario(input, commission, channel, rate).profit;
+  let lower = normalizeRubPerCny(input.exchangeRate);
+  if (profitAt(lower) <= 0) return null;
+  let upper = lower * 2;
+  for (let index = 0; index < 24 && profitAt(upper) > 0; index++) upper *= 2;
+  if (profitAt(upper) > 0) return null;
+  for (let index = 0; index < 45; index++) {
+    const trial = (lower + upper) / 2;
+    if (profitAt(trial) > 0) lower = trial;
+    else upper = trial;
+  }
+  return upper;
+}
+
 
 /**
  * 主计算函数：综合所有输入，输出完整计算结果 (RMB主导模式)
@@ -1555,108 +1367,36 @@ export function performFullCalculation(
   );
   dimensionWarnings.forEach(dw => warnings.push(dw.warning));
 
-  // 默认佣金
-  const defaultCommission: CategoryCommission = {
-    primaryCategory: input.primaryCategory,
-    secondaryCategory: input.secondaryCategory,
-    tiers: [
-      { min: 0, max: 1500, rate: 12 },
-      { min: 1500.01, max: 5000, rate: 15 },
-      { min: 5000.01, max: Infinity, rate: 18 },
-    ],
-  };
-  const activeCommission = commission || defaultCommission;
-  const purchaseCost = normalizeMoney(input.purchaseCost);
-  const domesticShipping = normalizeMoney(input.domesticShipping);
-  const packagingFee = normalizeMoney(input.packagingFee);
-
-  // ===== 核心变更：用 P_rmb 算出 P_rub，再用 P_rub 匹配佣金 =====
-  const priceRMB = normalizeMoney(input.targetPriceRMB);
-  const priceRUB = cnyToRub(priceRMB, input.exchangeRate);
-  
+  const quote = calculatePriceQuote(input, commission, shippingChannel);
+  const { purchase: purchaseCost, domesticShipping, packaging: packagingFee,
+    internationalShipping, oglServiceFee, cpcCost, cpaCost, returnCost } = quote.costs;
+  const { activeCommission, priceRMB, priceRUB, commissionRate, importVat, netProfit } = quote;
   const fulfillmentMode = input.fulfillmentMode || "RFBS";
-  const commissionRate = getCommissionRate(activeCommission, priceRUB, fulfillmentMode);
-  
-  // 物流费
-  const internationalShipping = shippingChannel
-    ? calculateShippingCost(shippingChannel, chargeableWeight)
-    : 0;
-  const oglServiceFee = calculateOglServiceFee(shippingChannel, priceRMB, input.exchangeRate);
-
-  // 广告费 (RMB)
-  const cpcCost = calculateInputCpcCost(input, priceRMB);
-  const cpaCost = calculateCpaCost(input.cpaEnabled, input.cpaRate, priceRMB);
-  const totalAdCost = cpcCost + cpaCost;
-  const variableCpcSalesPercent =
-    input.cpcEnabled && (input.cpcBillingMode || "bidCvr") === "salesPercent"
-      ? normalizePercent(input.cpcSalesPercent || 0)
-      : 0;
-  const platformProgramRate = getInputPlatformProgramRate(input);
-
-  // 退货成本 (RMB)
-  const returnCost = calculateReturnCost(
-    input.returnHandling,
-    input.returnRate,
-    purchaseCost,
-    domesticShipping,
-    internationalShipping
-  );
-
-  // 总固定成本 F_total (RMB)
-  const totalFixedCost =
-    purchaseCost +
-    domesticShipping +
-    packagingFee +
-    internationalShipping +
-    oglServiceFee +
-    cpcCost +
-    returnCost;
-
-  // 有效边际贡献率 M
   const cpaRateForM = input.cpaEnabled ? input.cpaRate : 0;
-  const M = calculateMarginalContribution(commissionRate, input.withdrawalFee, cpaRateForM, input.paymentFee, platformProgramRate);
+  const platformProgramRate = getInputPlatformProgramRate(input);
+  const totalAdCost = cpcCost + cpaCost;
+  const totalFixedCost = purchaseCost + domesticShipping + packagingFee + internationalShipping
+    + oglServiceFee + quote.costs.importVat + cpcCost + returnCost;
 
-  // 熔断检测
-  if (M <= 0) {
-    warnings.push("严重警告：平台抽成、广告率与手续费之和已超 100%，无论如何定价皆亏损！");
+  if (importVat.basis === "missing-rate") warnings.push("进口增值税待估：请填写欧元兑卢布汇率，或手动选择商品货值范围。");
+  if (priceRMB > 0 && importVat.basis === "customs" && input.importVat?.customsDutyRMB == null) {
+    warnings.push("超过 €200：进口增值税已计入，关税暂按 ¥0 计税，请填入实际应付关税。");
+  }
+  if (calculateMarginalContribution(commissionRate, input.withdrawalFee, cpaRateForM, input.paymentFee, platformProgramRate) <= 0) {
+    warnings.push("严重警告：平台抽成、广告率与手续费已耗尽售价收入。");
   }
 
-  // ===== 正向算利润：净利润(RMB) = P_rmb × M - F_total =====
-  const netProfit = M > 0 ? calculateNetProfit(priceRMB, M, totalFixedCost) : -totalFixedCost;
 
-  // 平台抽成金额 (RMB) = P_rmb × C%
-  const commissionAmount = priceRMB * (commissionRate / 100);
-
-  // 提现手续费金额 (RMB) = P_rmb × (1-C%) × W%
-  const withdrawalFeeAmount = priceRMB * (1 - normalizePercent(commissionRate) / 100) * (normalizePercent(input.withdrawalFee) / 100);
-  const paymentFeeAmount = priceRMB * (normalizePercent(input.paymentFee || 0) / 100);
-  const starPlanFeeAmount = calculateStarPlanFee(input.starPlanEnabled, input.starPlanRate ?? 1.5, priceRMB);
-  const ozonPremiumFeeAmount = calculateOzonPremiumFee(input.ozonPremiumEnabled, input.ozonPremiumRate ?? 2.5, priceRMB);
-
-  // ROI（投资回报率）= 净利润 ÷ 总成本 × 100%
-  // 总成本包含所有实际支出（采购+头程+包装+跨境运费+佣金+提现手续费+支付手续费+广告+退货损耗）
-  const totalCost = totalFixedCost + commissionAmount + withdrawalFeeAmount + paymentFeeAmount + starPlanFeeAmount + ozonPremiumFeeAmount + cpaCost;
-  const roi = totalCost > 0 ? (netProfit / totalCost) * 100 : 0;
-
-  // 销售利润率 = 净利润 / 收入(P_rmb)
-  const profitMargin = priceRMB > 0 ? (netProfit / priceRMB) * 100 : 0;
-
-  // 定价策略 (返回 RMB)
-  const pricingStrategies = calculatePricingStrategies(
-    activeCommission,
-    input.exchangeRate,
-    input.withdrawalFee,
-    cpaRateForM,
-    totalFixedCost - (variableCpcSalesPercent > 0 ? cpcCost : 0),
-    input.paymentFee,
-    variableCpcSalesPercent,
-    platformProgramRate,
-    fulfillmentMode
-  );
-  if (shippingChannel && getLogisticsMode(shippingChannel) === "OGL") {
-    for (const [key, margin] of [["breakEven", 0], ["lowProfit", 10], ["mediumProfit", 20], ["highProfit", 30]] as const) {
-      pricingStrategies[key] = reverseOglPrice(margin, input, activeCommission, shippingChannel).priceRMB;
-    }
+  const isOgl = shippingChannel && getLogisticsMode(shippingChannel) === "OGL";
+  const vatAffectsPricing = input.taxEnabled || needsImportVatPricing(input);
+  const priceFor = (margin: number) => reversePriceByBands(margin, input, activeCommission, shippingChannel, true).priceRMB;
+  const pricingStrategies = {
+    breakEven: priceFor(0),
+    lowProfit: priceFor(10),
+    mediumProfit: priceFor(20),
+    highProfit: priceFor(30),
+  };
+  if (isOgl) {
     suggestions.push("OGL费用已包含运输费和物流平台电子服务费；取消、退货费用按当前退损假设预估，未另设统一官方逆向费率。");
   }
 
@@ -1674,31 +1414,14 @@ export function performFullCalculation(
     fulfillmentMode
   );
   // 旧的跳档提示假设运输费不随价格变化；OGL跨组建议统一由定价矩阵给出。
-  if (blackHoleWarning && (!shippingChannel || getLogisticsMode(shippingChannel) !== "OGL")) {
+  if (blackHoleWarning && !isOgl && !vatAffectsPricing) {
     suggestions.push(blackHoleWarning);
   }
 
   // ===== 新增：广告风控计算 =====
-  // 计算不包含广告费的固定成本
-  const totalFixedCostWithoutAds = 
-    purchaseCost +
-    domesticShipping +
-    packagingFee +
-    internationalShipping + 
-    oglServiceFee +
-    returnCost;
-  
-  // 计算保本 ACOS
-  const breakEvenACOS = calculateBreakEvenACOS(
-    priceRMB,
-    commissionRate,
-    input.withdrawalFee,
-    input.cpaEnabled,
-    input.cpaEnabled ? input.cpaRate : 0,
-    totalFixedCostWithoutAds,
-    input.paymentFee,
-    platformProgramRate
-  );
+  // 达到保本时所得税为零，其他增值税仍需计入。
+  const availableAdBudget = Math.max(0, quote.taxes.preTaxNetProfit + totalAdCost - quote.taxes.vatPayable);
+  const breakEvenACOS = priceRMB > 0 ? availableAdBudget / priceRMB * 100 : 0;
   
   // 计算当前 ACOS
   const currentACOS = priceRMB > 0 ? (totalAdCost / priceRMB) * 100 : 0;
@@ -1728,7 +1451,7 @@ export function performFullCalculation(
   
   // ===== 新增：智能提醒计算 =====
   // 佣金跳档感应
-  const commissionTierBoundary = shippingChannel && getLogisticsMode(shippingChannel) === "OGL" ? { isNearBoundary: false } : detectCommissionTierBoundary(
+  const commissionTierBoundary = isOgl || vatAffectsPricing ? { isNearBoundary: false } : detectCommissionTierBoundary(
     priceRUB,
     input.exchangeRate,
     activeCommission,
@@ -1759,39 +1482,15 @@ export function performFullCalculation(
     warnings.push(`当前定价亏损 ¥${Math.abs(netProfit).toFixed(2)}，请提高售价或降低成本！`);
   }
 
-  const taxes = calculateTaxSimulation(input, netProfit);
-
-  // 🔹 税后口径：启用税务模拟时，主指标切换为税后
-  const effectiveNetProfit = taxes.enabled ? taxes.afterTaxNetProfit : netProfit;
-  const taxAmount = taxes.enabled ? taxes.vatPayable + taxes.corporateTax : 0;
-  const effectiveTotalCost = totalCost + taxAmount;
-  const effectiveRoi = taxes.enabled && effectiveTotalCost > 0 ? (effectiveNetProfit / effectiveTotalCost) * 100 : roi;
-  const effectiveProfitMargin = taxes.enabled && priceRMB > 0 ? (effectiveNetProfit / priceRMB) * 100 : profitMargin;
-
   return {
-    netProfit: effectiveNetProfit,
-    roi: effectiveRoi,
-    profitMargin: effectiveProfitMargin,
+    netProfit: quote.netProfit,
+    roi: quote.roi,
+    profitMargin: quote.profitMargin,
     commissionRate,
-    costs: {
-      purchase: purchaseCost,
-      domesticShipping,
-      packaging: packagingFee,
-      internationalShipping,
-      oglServiceFee,
-      commission: commissionAmount,
-      cpaCost,
-      cpcCost,
-      returnCost,
-      withdrawalFee: withdrawalFeeAmount,
-      paymentFee: paymentFeeAmount,
-      starPlanFee: starPlanFeeAmount,
-      ozonPremiumFee: ozonPremiumFeeAmount,
-      total: totalFixedCost + commissionAmount + withdrawalFeeAmount + paymentFeeAmount + starPlanFeeAmount + ozonPremiumFeeAmount + cpaCost + taxAmount,
-    },
-    taxes,
+    costs: quote.costs,
+    taxes: quote.taxes,
     pricingStrategies,
-    recommendedShipping: shippingChannel || DEFAULT_SHIPPING_DATA[0],
+    recommendedShipping: shippingChannel ?? null,
     shippingAlternatives: [],
     warnings,
     suggestions,
@@ -1812,10 +1511,6 @@ export function performFullCalculation(
     },
   };
 }
-
-const DEFAULT_SHIPPING_DATA: ShippingChannel[] = [
-  { id: "1", name: "中国邮政挂号小包", thirdParty: "中国邮政", serviceTier: "Small", serviceLevel: "Economy", fixFee: 2, varFeePerGram: 0.063, pricePerKg: 65, pricePerCubic: 0, minWeight: 0, maxWeight: 2000, maxLength: 60, maxWidth: 60, maxHeight: 60, maxSumDimension: 150, deliveryTimeMin: 25, deliveryTimeMax: 35, deliveryTime: 30, maxValueRUB: 30000, maxValue: 2460, billingType: "实际重量", volumetricDivisor: 0, ozonRating: 0, batteryAllowed: false, liquidAllowed: false },
-];
 
 /**
  * 智能售价建议：当用户未填写售价且无可用渠道时，
@@ -1846,26 +1541,6 @@ export interface SuggestedPriceResult {
   logisticsPriceRMB: number;
 }
 
-function getValueLimitRmb(
-  channel: ShippingChannel,
-  exchangeRate: number,
-  valueLimitCurrency: "RMB" | "RUB",
-  boundary: "min" | "max"
-): number | undefined {
-  const rmbValue = boundary === "min" ? channel.minValue : channel.maxValue;
-  const rubValue = boundary === "min" ? channel.minValueRUB : channel.maxValueRUB;
-
-  if (valueLimitCurrency === "RMB") {
-    if (rmbValue !== undefined && rmbValue !== null) return normalizeMoney(rmbValue);
-    if (rubValue !== undefined && rubValue !== null) return normalizeMoney(rubToCny(rubValue, exchangeRate));
-    return boundary === "min" ? 0 : undefined;
-  }
-
-  if (rubValue !== undefined && rubValue !== null) return normalizeMoney(rubToCny(rubValue, exchangeRate));
-  if (rmbValue !== undefined && rmbValue !== null) return normalizeMoney(rmbValue);
-  return boundary === "min" ? 0 : undefined;
-}
-
 export function calculateSuggestedPrice(
   unavailableChannels: UnavailableShippingChannel[],
   exchangeRate: number, // RUB/CNY
@@ -1885,20 +1560,19 @@ export function calculateSuggestedPrice(
     const hasOtherReason = ch.interceptionReasons.some(r => r.dimension !== "货值");
     
     if (hasPriceReason && !hasOtherReason) {
-      const logisticsPriceRMB = getValueLimitRmb(ch, exchangeRate, valueLimitCurrency, "min") || 0;
-      const maxPriceRMB = getValueLimitRmb(ch, exchangeRate, valueLimitCurrency, "max");
-      const minValueRUB = cnyToRub(logisticsPriceRMB, exchangeRate);
+      const { min: logisticsPriceRMB, max: maxPriceRMB } = getSettlementValueBounds(ch, {
+        exchangeRate: normalizeRubPerCny(exchangeRate),
+        quoteExchangeRate: input?.quoteExchangeRate,
+        valueLimitCurrency,
+      });
+      const displayFactor = normalizeRubPerCny(exchangeRate) / normalizeRubPerCny(input?.quoteExchangeRate ?? exchangeRate);
 
       let profitPriceRMB: number | undefined;
       let reason: "profit-target" | "logistics-threshold" = "logistics-threshold";
 
       if (input && commission) {
-        const reverseResult = reversePriceFromMargin(
-          safeTargetMargin,
-          { ...input, targetPriceRMB: Math.max(input.targetPriceRMB || 0, logisticsPriceRMB, 100) },
-          commission,
-          ch
-        );
+        const trial = { ...input, targetPriceRMB: Math.max(input.targetPriceRMB || 0, logisticsPriceRMB, 100), valueLimitCurrency };
+        const reverseResult = reversePriceByBands(safeTargetMargin, trial, commission, ch, true, 1);
 
         if (reverseResult.error || reverseResult.priceRMB <= 0) {
           unfixableCount++;
@@ -1909,9 +1583,9 @@ export function calculateSuggestedPrice(
         reason = "profit-target";
       }
 
-      const suggestedPriceRMB = Math.ceil(Math.max(logisticsPriceRMB, profitPriceRMB || 0));
+      const suggestedPriceRMB = Math.ceil(Math.max(logisticsPriceRMB, profitPriceRMB || 0) * displayFactor - 1e-9) / displayFactor;
 
-      if (maxPriceRMB !== undefined && suggestedPriceRMB > maxPriceRMB) {
+      if (compareVatThreshold(suggestedPriceRMB, maxPriceRMB) > 0) {
         unfixableCount++;
         continue;
       }

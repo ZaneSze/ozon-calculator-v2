@@ -36,11 +36,12 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { CategoryCommission, CalculationResult, CalculationInput, ShippingChannel } from "@/lib/types";
 import { calculateShippingCost } from "@/lib/data-hub-context";
-import { getCommissionRate, getCommissionTiersForMode, calculateMarginalContribution, calculateNetProfit, detectShippingDimensionLimits } from "@/lib/calculator";
-import { cnyToRub, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, rubToCny } from "@/lib/currency";
+import { getCommissionTiersForMode, calculatePriceQuote, calculateSettlementScenario, findBreakEvenSettlementRate, detectShippingDimensionLimits } from "@/lib/calculator";
+import { PricingRecommendationPanel } from "@/components/pricing-recommendation-panel";
+import type { PricingRecommendations } from "@/lib/pricing-recommendations";
+import { cnyToRub, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny } from "@/lib/currency";
 import { calculateOzonPricing } from "@/lib/ozon-pricing";
 import { isProfitMarginBelowThreshold } from "@/lib/profit-threshold";
-import { calculateOglServiceFee } from "@/lib/ogl";
 import { WeightWithKg } from "@/components/weight-with-kg";
 import {
   PieChart,
@@ -73,16 +74,12 @@ interface DashboardProps {
   allShippingChannels: ShippingChannel[];
   selectedChannel: ShippingChannel | null;
   onSelectChannel: (channel: ShippingChannel) => void;
-  profitCurve: { priceRMB: number; priceRUB: number; profit: number; commissionRate: number }[];
-  stressTest: {
-    at5PercentDrop: number;
-    at10PercentDrop: number;
-    zeroProfitRate: number;
-  };
+  profitCurve: { priceRMB: number; priceRUB: number; profit: number | null; commissionRate: number | null }[];
   multiItemProfit: {
     profitPerItem: number;
     totalProfit: number;
     profitMargin: number;
+    channelName: string;
   } | null;
   sixTierPricing: Array<{
     label: string;
@@ -92,12 +89,17 @@ interface DashboardProps {
     description: string;
     color: string;
     disabled: boolean;
+    channelId?: string;
+    netProfit?: number;
+    realizedMargin?: number;
     error?: string;
   }>;
+  pricingRecommendations: PricingRecommendations | null;
+  pricingRecommendationIssue: string | null;
   // 用于汇率抗压滑块计算
   commission?: CategoryCommission;
   onCopyOzonPrice?: (label: string, value: string) => void;
-  onApplyPrice?: (priceRMB: number) => void;
+  onApplyPrice?: (priceRMB: number, channelId?: string) => void;
 }
 
 function getFinanceTextClass(value: number | undefined | null): string {
@@ -125,9 +127,10 @@ export function Dashboard({
   selectedChannel,
   onSelectChannel,
   profitCurve,
-  stressTest,
   multiItemProfit,
   sixTierPricing,
+  pricingRecommendations,
+  pricingRecommendationIssue,
   commission,
   onCopyOzonPrice,
   onApplyPrice,
@@ -186,78 +189,17 @@ export function Dashboard({
   // ====== 汇率抗压滑块状态 ======
   const [customDropPercent, setCustomDropPercent] = useState(0);
   
-  const exchangeScenarioBase = useMemo(() => {
-    const frontPriceRUB = cnyToRub(effectiveTargetPriceRMB, effectiveRubPerCny);
-    const cpaRateForM = input.cpaEnabled ? input.cpaRate : 0;
-    const cpcSalesPercent =
-      input.cpcEnabled && (input.cpcBillingMode || "bidCvr") === "salesPercent"
-        ? input.cpcSalesPercent || 0
-        : 0;
-    const fixedCost =
-      result.costs.total -
-      result.costs.commission -
-      result.costs.withdrawalFee -
-      result.costs.paymentFee -
-      (result.costs.starPlanFee || 0) -
-      (result.costs.ozonPremiumFee || 0) -
-      (result.costs.oglServiceFee || 0) -
-      result.costs.cpaCost -
-      (cpcSalesPercent > 0 ? result.costs.cpcCost : 0);
+  const settlementInput = useMemo(() => ({
+    ...input,
+    targetPriceRMB: effectiveTargetPriceRMB,
+    exchangeRate: effectiveRubPerCny,
+    quoteExchangeRate: input.exchangeRate,
+  }), [effectiveRubPerCny, effectiveTargetPriceRMB, input]);
 
-    return { frontPriceRUB, cpaRateForM, cpcSalesPercent, fixedCost };
-  }, [effectiveRubPerCny, effectiveTargetPriceRMB, input, result.costs]);
-
-  const calculateExchangeScenario = useCallback((worsenPercent: number) => {
-    const safeRate = effectiveRubPerCny > 0 ? effectiveRubPerCny : 0;
-    const nextExchangeRate = safeRate * (1 + worsenPercent / 100);
-    const priceRMB = nextExchangeRate > 0 ? rubToCny(exchangeScenarioBase.frontPriceRUB, nextExchangeRate) : 0;
-
-    if (!commission || safeRate <= 0 || exchangeScenarioBase.frontPriceRUB <= 0) {
-      return {
-        worsenPercent,
-        exchangeRate: nextExchangeRate,
-        priceRMB,
-        profit: worsenPercent === 0 ? result.netProfit : 0,
-        commissionRate: result.commissionRate,
-      };
-    }
-
-    const commissionRate = getCommissionRate(
-      commission,
-      exchangeScenarioBase.frontPriceRUB,
-      input.fulfillmentMode || "RFBS"
-    );
-    const baseM = calculateMarginalContribution(
-      commissionRate,
-      input.withdrawalFee,
-      exchangeScenarioBase.cpaRateForM,
-      input.paymentFee,
-      (input.starPlanEnabled ? input.starPlanRate || 1.5 : 0) +
-      (input.ozonPremiumEnabled ? input.ozonPremiumRate || 2.5 : 0)
-    );
-    const marginAfterSalesCpc = baseM - Math.max(0, exchangeScenarioBase.cpcSalesPercent || 0) / 100;
-    const scenarioFixedCost = exchangeScenarioBase.fixedCost + calculateOglServiceFee(result.recommendedShipping, priceRMB, nextExchangeRate);
-    const profit =
-      marginAfterSalesCpc > 0
-        ? calculateNetProfit(priceRMB, marginAfterSalesCpc, scenarioFixedCost)
-        : -scenarioFixedCost;
-
-    return { worsenPercent, exchangeRate: nextExchangeRate, priceRMB, profit, commissionRate };
-  }, [
-    commission,
-    effectiveRubPerCny,
-    exchangeScenarioBase,
-    input.fulfillmentMode,
-    input.paymentFee,
-    input.ozonPremiumEnabled,
-    input.ozonPremiumRate,
-    input.starPlanEnabled,
-    input.starPlanRate,
-    input.withdrawalFee,
-    result.recommendedShipping,
-    result.commissionRate,
-    result.netProfit,
-  ]);
+  const calculateExchangeScenario = useCallback((worsenPercent: number) => ({
+    worsenPercent,
+    ...calculateSettlementScenario(settlementInput, commission, selectedChannel, effectiveRubPerCny * (1 + worsenPercent / 100)),
+  }), [commission, effectiveRubPerCny, selectedChannel, settlementInput]);
 
   // ====== 搜索与筛选状态 ======
   const [searchTerm, setSearchTerm] = useState("");
@@ -281,6 +223,7 @@ export function Dashboard({
       { name: "采购+头程+包装", value: result.costs.purchase + result.costs.domesticShipping + result.costs.packaging },
       { name: "跨境运费", value: result.costs.internationalShipping },
       { name: "OGL电子服务费", value: result.costs.oglServiceFee || 0 },
+      { name: "进口增值税", value: result.costs.importVat || 0 },
       { name: "平台佣金", value: result.costs.commission },
       { name: "提现手续费", value: result.costs.withdrawalFee },
       { name: "支付手续费", value: result.costs.paymentFee },
@@ -551,18 +494,18 @@ export function Dashboard({
 
   const displaySelectedTierIndex = pendingSelectedTier?.index ?? selectedTierIndex;
 
-  const applyTierPrice = useCallback((index: number, priceRMB: number) => {
+  const applyTierPrice = useCallback((index: number, priceRMB: number, channelId?: string) => {
     setPendingSelectedTier({ index, priceRMB });
-    onApplyPrice?.(priceRMB);
+    onApplyPrice?.(priceRMB, channelId);
   }, [onApplyPrice]);
 
-  const recommendedTier = sixTierPricing[recommendedTierIndex];
   const selectedShippingName = selectedChannel?.thirdParty || selectedChannel?.name || shippingChannels.available[0]?.thirdParty || shippingChannels.available[0]?.name || "暂无可用物流";
   const targetMarginFloor = Math.max(0, profitWarningThreshold ?? 0);
   const targetProfitFloor = effectiveTargetPriceRMB > 0 ? effectiveTargetPriceRMB * (targetMarginFloor / 100) : 0;
   const currentAdCost = result.costs.cpaCost + result.costs.cpcCost;
-  const profitBeforeAds = result.netProfit + currentAdCost;
-  const breakEvenAdCost = Math.max(0, profitBeforeAds);
+  const breakEvenAdCost = result.adRiskControl
+    ? effectiveTargetPriceRMB * result.adRiskControl.breakEvenACOS / 100
+    : Math.max(0, result.netProfit + currentAdCost);
   const breakEvenAcosLimit = effectiveTargetPriceRMB > 0
     ? (result.adRiskControl?.breakEvenACOS ?? (breakEvenAdCost / effectiveTargetPriceRMB) * 100)
     : 0;
@@ -575,6 +518,9 @@ export function Dashboard({
       { label: "采购成本", value: result.costs.purchase + result.costs.domesticShipping + result.costs.packaging, color: "#5B5CF6" },
       { label: "物流运输费", value: result.costs.internationalShipping, color: "#F59E0B" },
       { label: "OGL电子服务费", value: result.costs.oglServiceFee || 0, color: "#2563EB" },
+      { label: "进口增值税", value: result.costs.importVat || 0, color: "#7C3E84" },
+      { label: "其他增值税", value: result.taxes?.vatPayable || 0, color: "#9D174D" },
+      { label: "企业所得税", value: result.taxes?.corporateTax || 0, color: "#64748B" },
       { label: "平台佣金", value: result.costs.commission, color: "#10B981" },
       { label: "支付手续费", value: result.costs.paymentFee, color: "#8B5CF6" },
       { label: "星星计划", value: result.costs.starPlanFee || 0, color: "#EC4899" },
@@ -589,7 +535,7 @@ export function Dashboard({
       items.push({ label: "净利润", value: result.netProfit, color: "#EF4444", percent: (result.netProfit / denominator) * 100 });
     }
     return items;
-  }, [effectiveTargetPriceRMB, result.costs, result.netProfit]);
+  }, [effectiveTargetPriceRMB, result.costs, result.netProfit, result.taxes]);
 
   const sensitivityData = useMemo(() => {
     return [-15, -10, -5, 0, 5, 10, 15].map((percent) => {
@@ -611,46 +557,21 @@ export function Dashboard({
     return calculateExchangeScenario(customDropPercent);
   }, [calculateExchangeScenario, customDropPercent]);
 
-  const breakEvenExchangeRate = useMemo(() => {
-    if (!commission || result.netProfit <= 0 || effectiveRubPerCny <= 0) return null;
-    let low = effectiveRubPerCny;
-    let high = effectiveRubPerCny * 2;
-    let highProfit = calculateExchangeScenario(100).profit;
+  const breakEvenExchangeRate = useMemo(
+    () => findBreakEvenSettlementRate(settlementInput, commission, selectedChannel),
+    [commission, selectedChannel, settlementInput]
+  );
 
-    while (highProfit > 0 && high < effectiveRubPerCny * 8) {
-      high *= 1.5;
-      const worsenPercent = ((high / effectiveRubPerCny) - 1) * 100;
-      highProfit = calculateExchangeScenario(worsenPercent).profit;
-    }
-
-    if (highProfit > 0) return null;
-
-    for (let index = 0; index < 36; index += 1) {
-      const mid = (low + high) / 2;
-      const worsenPercent = ((mid / effectiveRubPerCny) - 1) * 100;
-      const profit = calculateExchangeScenario(worsenPercent).profit;
-      if (profit > 0) {
-        low = mid;
-      } else {
-        high = mid;
-      }
-    }
-
-    return high;
-  }, [calculateExchangeScenario, commission, effectiveRubPerCny, result.netProfit]);
-
-  const adImpactRows = useMemo(() => {
-    return [5, 10, 15].map((acos) => {
-      const adCost = effectiveTargetPriceRMB * (acos / 100);
-      const profit = profitBeforeAds - adCost;
-      return {
-        acos,
-        adCost,
-        profit,
-        margin: effectiveTargetPriceRMB > 0 ? (profit / effectiveTargetPriceRMB) * 100 : 0,
-      };
-    });
-  }, [effectiveTargetPriceRMB, profitBeforeAds]);
+  const adImpactRows = useMemo(() => [5, 10, 15].map((acos) => {
+    const quote = calculatePriceQuote({
+      ...settlementInput,
+      cpaEnabled: false,
+      cpcEnabled: true,
+      cpcBillingMode: "salesPercent",
+      cpcSalesPercent: acos,
+    }, commission, selectedChannel);
+    return { acos, adCost: quote.costs.cpcCost, profit: quote.netProfit, margin: quote.profitMargin };
+  }), [commission, selectedChannel, settlementInput]);
 
   return (
     <div className="space-y-3 pr-1">
@@ -665,7 +586,7 @@ export function Dashboard({
           <div className="rounded-xl border border-slate-200 bg-white p-3">
             <div className="mb-3 flex items-center justify-between text-xs">
               <span className="font-bold text-slate-700">售价构成占比</span>
-              <span className="text-slate-500">售价：¥{input.targetPriceRMB.toFixed(2)}</span>
+              <span className="text-slate-500">回款口径：¥{effectiveTargetPriceRMB.toFixed(2)}</span>
             </div>
             <div className="flex h-14 overflow-hidden rounded-lg bg-slate-100">
               {costSegments.map((segment) => (
@@ -689,8 +610,8 @@ export function Dashboard({
               ))}
             </div>
             <div className="mt-4 inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-              <span className="text-slate-500">售价：</span>
-              <b className="text-slate-800">¥{input.targetPriceRMB.toFixed(2)}</b>
+              <span className="text-slate-500">回款：</span>
+              <b className="text-slate-800">¥{effectiveTargetPriceRMB.toFixed(2)}</b>
               <span className="mx-2 text-slate-300">|</span>
               <span className="text-slate-500">总成本：</span>
               <b className="text-slate-800">¥{result.costs.total.toFixed(2)}</b>
@@ -698,6 +619,19 @@ export function Dashboard({
               <span className="text-slate-500">净利润：</span>
               <b className={result.netProfit >= 0 ? "text-red-600" : "text-emerald-600"}>¥{result.netProfit.toFixed(2)}</b>
             </div>
+            {!selectedChannel && <p className="mt-1 text-xs text-amber-800">暂无可发物流，当前利润为未计运费的估算。</p>}
+            {result.warnings.some((warning) => warning.startsWith("进口增值税待估")) &&
+              <p className="mt-1 text-xs text-amber-800">缺少欧元汇率，当前利润暂未扣除进口增值税。</p>}
+            {input.multiItemCount > 1 && (
+              <div className="mt-2 rounded-md border bg-secondary px-2 py-1 text-xs">
+                {multiItemProfit ? (
+                  <>
+                    <p>{input.multiItemCount} 件装 · {multiItemProfit.channelName} · 整单净利 <b>¥{multiItemProfit.totalProfit.toFixed(2)}</b> · 单件净利 ¥{multiItemProfit.profitPerItem.toFixed(2)}</p>
+                    <p className="text-muted-foreground">体积重按单件乘件数估算，请核对打包后的外部尺寸。</p>
+                  </>
+                ) : <p className="text-amber-800">暂无符合整单货值和重量的渠道，无法估算多件装利润。</p>}
+              </div>
+            )}
             {result.netProfit < 0 && (
               <div className="mt-1 text-[11px] text-emerald-600 font-medium">
                 ⚠ 当前售价低于总成本，亏损 ¥{Math.abs(result.netProfit).toFixed(2)}
@@ -709,6 +643,12 @@ export function Dashboard({
           </div>
         </CardContent>
       </Card>
+
+      <PricingRecommendationPanel
+        recommendations={pricingRecommendations}
+        emptyMessage={pricingRecommendationIssue ?? "暂无可比较的报价。"}
+        onApply={(price, channelId) => onApplyPrice?.(price, channelId)}
+      />
 
       <Card className="border-slate-200 shadow-none">
         <CardHeader className="px-4 py-3">
@@ -728,11 +668,11 @@ export function Dashboard({
                   tabIndex={tier.disabled ? -1 : 0}
                   aria-disabled={tier.disabled}
                   aria-pressed={isSelected}
-                  onClick={() => !tier.disabled && applyTierPrice(index, tier.priceRMB)}
+                  onClick={() => !tier.disabled && applyTierPrice(index, tier.priceRMB, tier.channelId)}
                   onKeyDown={(event) => {
                     if (!tier.disabled && (event.key === "Enter" || event.key === " ")) {
                       event.preventDefault();
-                      applyTierPrice(index, tier.priceRMB);
+                      applyTierPrice(index, tier.priceRMB, tier.channelId);
                     }
                   }}
                   className={`min-h-[148px] rounded-lg border p-2.5 text-left transition-colors ${
@@ -745,11 +685,11 @@ export function Dashboard({
                 >
                   <div className="mb-2 flex items-start justify-between gap-2">
                     <div className={`text-sm font-bold ${isSelected || isRecommended ? "text-primary" : tier.color === "red" ? "text-red-700" : "text-foreground"}`}>
-                      {tier.label.replace("常规价", "推荐价")}
+                      {tier.label}
                       {isSelected && <span className="ml-1 text-[10px] text-slate-500">（当前）</span>}
                     </div>
                     <div className="flex shrink-0 flex-wrap justify-end gap-1">
-                      {isRecommended && !isSelected && <span className="rounded bg-accent px-2 py-0.5 text-[10px] font-bold text-primary">推荐</span>}
+                      {isRecommended && !isSelected && <span className="rounded bg-accent px-2 py-0.5 text-[10px] font-bold text-primary">参考</span>}
                       {isSelected && <span className="rounded bg-primary px-2 py-0.5 text-[10px] font-bold text-primary-foreground">当前</span>}
                     </div>
                   </div>
@@ -761,14 +701,14 @@ export function Dashboard({
                         <div className={`text-2xl font-black leading-none tabular-nums ${isSelected ? "text-primary" : "text-foreground"}`}>
                           ¥{tier.priceRMB.toFixed(2)}
                         </div>
-                        <div className="rounded-md bg-secondary px-2 py-1 text-right text-xs font-bold text-foreground">
-                          利润率 {tier.profitMargin}%
+                        <div className="rounded-md bg-secondary px-2 py-1 text-right text-xs font-bold text-foreground" title={`目标利润率 ${tier.profitMargin}%`}>
+                          利润率 {tier.realizedMargin?.toFixed(1) ?? "—"}%
                         </div>
                       </div>
                       <div className="mt-2 grid gap-1 border-t border-slate-200 pt-2 text-xs">
                         <div className="flex justify-between text-slate-600">
                           <span>利润</span>
-                          <b className={getFinanceTextClass(tier.priceRMB * tier.profitMargin / 100)}>¥{(tier.priceRMB * tier.profitMargin / 100).toFixed(2)}</b>
+                          <b className={getFinanceTextClass(tier.netProfit)}>¥{tier.netProfit?.toFixed(2) ?? "—"}</b>
                         </div>
                         <div className="truncate text-slate-500" title={tier.description}>适合：{tier.description}</div>
                       </div>
@@ -890,7 +830,7 @@ export function Dashboard({
             <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
               <div className="mb-2 flex items-center justify-between text-xs">
                 <span className="font-bold text-slate-700">利润敏感性分析</span>
-                <span className="text-slate-500">当前汇率：1 CNY = {input.exchangeRate.toFixed(2)} RUB</span>
+                <span className="text-slate-500">基准回款汇率：1 CNY = {effectiveRubPerCny.toFixed(2)} RUB</span>
               </div>
               <div className="h-48">
                 <ResponsiveContainer width="100%" height={180} minWidth={200}>
@@ -964,7 +904,7 @@ export function Dashboard({
 
         <Card className="border-slate-200 shadow-none">
           <CardHeader className="px-4 py-3">
-            <CardTitle className="text-base font-black text-slate-800">广告投入影响 <span className="text-xs font-medium text-slate-400">（以推荐价计算）</span></CardTitle>
+            <CardTitle className="text-base font-black text-slate-800">广告投入影响 <span className="text-xs font-medium text-slate-400">（按当前售价计算）</span></CardTitle>
           </CardHeader>
           <CardContent className="px-4 pb-4">
             <table className="w-full text-xs">
@@ -1015,7 +955,7 @@ export function Dashboard({
               下一步运营建议
             </div>
             {[
-              { label: "建议售价", value: recommendedTier ? `¥${recommendedTier.priceRMB.toFixed(0)} - ¥${Math.ceil(recommendedTier.priceRMB * 1.1)}` : `¥${input.targetPriceRMB.toFixed(0)}`, sub: "建议区间", tone: "text-orange-600" },
+              { label: "建议售价", value: pricingRecommendations?.recommended ? `¥${pricingRecommendations.recommended.priceRMB.toFixed(2)}` : "—", sub: "最低达标价", tone: "text-orange-600" },
               { label: "推荐物流", value: selectedShippingName, sub: "性价比优先", tone: "text-slate-800" },
               {
                 label: "广告上限",

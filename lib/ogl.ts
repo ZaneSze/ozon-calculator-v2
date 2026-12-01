@@ -14,7 +14,7 @@ export function calculateOglServiceFee(channel: ShippingChannel | undefined | nu
   if (!channel || getLogisticsMode(channel) !== "OGL") return 0;
   if (!Number.isFinite(rubPerCny) || rubPerCny <= 0) throw new Error("OGL费用计算需要有效的卢布/人民币汇率");
   const valueRUB = Math.max(0, Number.isFinite(priceRMB) ? priceRMB : 0) * rubPerCny;
-  return Math.min(200, Math.max(15, valueRUB * 0.02)) / rubPerCny;
+  return valueRUB > 0 ? Math.min(200, Math.max(15, valueRUB * 0.02)) / rubPerCny : 0;
 }
 
 const normalize = (value: unknown) => String(value ?? "").replace(/[\s（），(),]/g, "").toLowerCase();

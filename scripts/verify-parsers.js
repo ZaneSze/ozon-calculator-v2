@@ -3,6 +3,16 @@ const fs = require("node:fs");
 const Papa = require("papaparse");
 const XLSX = require("xlsx");
 const { loadTsModule } = require("./ts-module-loader");
+const { convertCurrency, parseExchangeRates } = loadTsModule(path.join("lib", "exchange-rates.ts"));
+const assert = require("node:assert/strict");
+
+const threeCurrencyRates = parseExchangeRates({ data: { currency: "RUB", rates: { CNY: "0.125", EUR: "0.0125" } } });
+assert.deepEqual({ ...threeCurrencyRates }, { rubPerCny: 8, rubPerEur: 80 });
+assert.equal(convertCurrency(100, "EUR", "RUB", threeCurrencyRates), 8000);
+assert.equal(convertCurrency(8000, "RUB", "CNY", threeCurrencyRates), 1000);
+assert.equal(convertCurrency(1000, "CNY", "EUR", threeCurrencyRates), 100);
+assert.equal(convertCurrency(100, "CNY", "EUR", { rubPerCny: 8 }), undefined);
+assert.throws(() => parseExchangeRates({ data: { currency: "RUB", rates: { CNY: "0.125", EUR: "0" } } }), /三币种/);
 
 const {
   normalizeLimitValue,

@@ -2,6 +2,14 @@ export type ValueLimitCurrency = "RMB" | "RUB";
 
 export const DEFAULT_RUB_PER_CNY = 12;
 
+// 只容忍换算带来的浮点误差，不把相差一分的金额视为相等。
+export function compareCurrencyAmount(value: number, boundary: number): -1 | 0 | 1 {
+  if (value === boundary) return 0;
+  const tolerance = Math.max(Math.abs(value), Math.abs(boundary)) * Number.EPSILON * 8;
+  if (Number.isFinite(tolerance) && Math.abs(value - boundary) <= tolerance) return 0;
+  return value < boundary ? -1 : 1;
+}
+
 export function normalizeRubPerCny(rate: number | undefined | null): number {
   const parsed = Number(rate);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_RUB_PER_CNY;

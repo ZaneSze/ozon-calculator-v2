@@ -12,11 +12,14 @@ import {
 } from "./column-keywords";
 import { DEFAULT_COMMISSION_DATA, DEFAULT_SHIPPING_DATA } from "./default-data";
 import { buildColumnMapping, getFieldSchema, LOGISTICS_FIELDS } from "./constants";
-import { cnyToRub } from "./currency";
+import { cnyToRub, compareCurrencyAmount } from "./currency";
 import type { ValueLimitCurrency } from "./currency";
+import { getShippingEdgeChecks, getShippingValueRange } from "./shipping-eligibility";
 import {
-  normalizeLimitValue,
+  assertShippingRateCurrency,
+  isShippingAttributeAllowed,
   parseDeliveryTime as parseDeliveryTimeShared,
+  parseShippingDimensionLimits,
   parseShippingRateString as parseShippingRateStringShared,
   parseValueRange as parseValueRangeShared,
 } from "./logistics-parsing";
@@ -134,29 +137,16 @@ export function evaluateDimensionInterceptions(
   const safeLength = Number.isFinite(length) ? Math.max(0, length) : 0;
   const safeWidth = Number.isFinite(width) ? Math.max(0, width) : 0;
   const safeHeight = Number.isFinite(height) ? Math.max(0, height) : 0;
-  const productDims = [safeLength, safeWidth, safeHeight].sort((a, b) => b - a);
-  const [pLongest, pMiddle, pShortest] = productDims;
-  const channelDims = [
-    normalizePositiveLimit(channel.maxLength),
-    normalizePositiveLimit(channel.maxWidth),
-    normalizePositiveLimit(channel.maxHeight),
-  ];
-
-  if (interceptionConfig.maxLength !== false && channelDims.every((limit) => limit !== undefined)) {
-    const sortedChannelDims = (channelDims as number[]).sort((a, b) => b - a);
-    const checks = [
-      { label: "最长边", product: pLongest, limit: sortedChannelDims[0] },
-      { label: "中间边", product: pMiddle, limit: sortedChannelDims[1] },
-      { label: "最短边", product: pShortest, limit: sortedChannelDims[2] },
-    ];
-    const failed = checks.find((check) => check.product > check.limit);
+  if (interceptionConfig.maxLength !== false) {
+    const failed = getShippingEdgeChecks(safeLength, safeWidth, safeHeight, channel)
+      .find((check) => check.current > check.limit);
 
     if (failed) {
       reasons.push({
         dimension: "边长",
         code: "EDGE_TOO_LONG",
         message: "单边尺寸超限（包裹可旋转）",
-        details: `商品${failed.label} ${failed.product}cm > 渠道 ${failed.limit}cm`,
+        details: `商品${failed.label} ${failed.current}cm > 渠道 ${failed.limit}cm`,
       });
     }
   }
@@ -181,49 +171,25 @@ export function evaluateValueInterceptions(
   channel: ShippingChannel,
   valueLimitCurrency: ValueLimitCurrency
 ): ShippingInterceptionReason[] {
-  const rmbLimit = {
-    currency: "RMB" as const,
-    min: normalizeLimitValue(channel.minValue),
-    max: normalizeLimitValue(channel.maxValue),
-    price: normalizeNonNegativeMoney(priceRMB),
-    symbol: "¥",
-  };
-  const rubLimit = {
-    currency: "RUB" as const,
-    min: normalizeLimitValue(channel.minValueRUB),
-    max: normalizeLimitValue(channel.maxValueRUB),
-    price: normalizeNonNegativeMoney(priceRUB),
-    symbol: "₽",
-  };
-  const preferredLimit = valueLimitCurrency === "RMB" ? rmbLimit : rubLimit;
-  const fallbackLimit = valueLimitCurrency === "RMB" ? rubLimit : rmbLimit;
-  const activeLimit =
-    preferredLimit.min !== undefined || preferredLimit.max !== undefined
-      ? preferredLimit
-      : fallbackLimit.min !== undefined || fallbackLimit.max !== undefined
-        ? fallbackLimit
-        : null;
-
-  if (!activeLimit) return [];
-
-  const min = activeLimit.min;
-  const max = activeLimit.max;
-  const current = activeLimit.price;
-  const unit = activeLimit.symbol;
-  const usedFallback = activeLimit.currency !== valueLimitCurrency;
+  const { currency, min, max } = getShippingValueRange(channel, valueLimitCurrency);
+  const current = normalizeNonNegativeMoney(currency === "RMB" ? priceRMB : priceRUB);
+  const unit = currency === "RMB" ? "¥" : "₽";
+  const usedFallback = currency !== valueLimitCurrency;
   const fallbackText = usedFallback ? "（所选口径缺失，使用备用货值口径）" : "";
   const rangeText = `${min !== undefined ? `${unit}${min}` : "无下限"}-${max !== undefined ? `${unit}${max}` : "无上限"}`;
 
-  if (!((min !== undefined && current < min) || (max !== undefined && current > max))) return [];
+  const tooLow = min !== undefined && compareCurrencyAmount(current, min) < 0;
+  const tooHigh = max !== undefined && compareCurrencyAmount(current, max) > 0;
+  if (!tooLow && !tooHigh) return [];
 
-  const code = min !== undefined && current < min ? "VALUE_TOO_LOW" : "VALUE_LIMIT";
-  const message = min !== undefined && current < min ? "商品售价低于渠道货值下限" : "商品售价超出渠道货值上限";
+  const code = tooLow ? "VALUE_TOO_LOW" : "VALUE_LIMIT";
+  const message = tooLow ? "商品售价低于渠道货值下限" : "商品售价超出渠道货值上限";
 
   return [{
     dimension: "货值",
     code,
     message,
-    details: `当前 ${unit}${current.toFixed(activeLimit.currency === "RMB" ? 2 : 0)} 不在 ${rangeText} 范围内${fallbackText}`,
+    details: `当前 ${unit}${current.toFixed(2)} 不在 ${rangeText} 范围内${fallbackText}`,
   }];
 }
 
@@ -327,7 +293,7 @@ function findShippingHeaderRow(rows: string[][]): number {
  * 
  * 格式示例:
  *   - "¥3.12 + ¥0.0468/1 g"
- *   - "$0.38 + $0.00522/1 g"
+ *   - "¥2 + ¥50/1 kg"
  *   - "¥2,75 + ¥0,0385/1 г"
  *   - "3.12 RMB + 0.0468 RMB/g"
  *   - "固定费: 3.12元，变动费: 0.0468元/克"
@@ -336,68 +302,6 @@ function findShippingHeaderRow(rows: string[][]): number {
  */
 function parseShippingRateString(rateStr: string): { fixFee: number; varFeePerGram: number } {
   return parseShippingRateStringShared(rateStr);
-}
-
-/**
- * 解析尺寸限制字符串
- * 格式示例: "边长总和 ≤ 90 cm, 长边 ≤ 60 cm", "总和少于90", "长边<60"
- * 返回 { maxSum, maxLength }
- */
-function parseDimensionString(dimStr: string): { maxSum: number; maxLength: number } {
-  const result = { maxSum: Infinity, maxLength: Infinity };
-
-  if (!dimStr || dimStr.trim() === "") return result;
-
-  // 🔹 中文：边长总和限制（兼容 ≤, <=, <, 少于, 不超过）
-  const sumPatterns = [
-    /边长总和\s*[≤<]\s*(\d+)/,
-    /边长总和\s*(?:少于|不超过)\s*(\d+)/,
-    /尺寸总和\s*[≤<]\s*(\d+)/,
-    /尺寸总和\s*(?:少于|不超过)\s*(\d+)/,
-    /三边总和\s*[≤<]\s*(\d+)/,
-    /三边总和\s*(?:少于|不超过)\s*(\d+)/,
-    /总尺寸\s*[≤<]\s*(\d+)/,
-    /总尺寸\s*(?:少于|不超过)\s*(\d+)/,
-    /总和\s*[≤<]\s*(\d+)/,
-    /总和\s*(?:少于|不超过)\s*(\d+)/,
-    /sum\s*[≤<]\s*(\d+)/i,
-    /сумма\s*[≤<]\s*(\d+)/i,
-  ];
-  
-  for (const pattern of sumPatterns) {
-    const match = dimStr.match(pattern);
-    if (match) {
-      result.maxSum = parseInt(match[1]);
-      break;
-    }
-  }
-
-  // 🔹 中文：长边限制（兼容 ≤, <=, <, 少于, 不超过）
-  const lengthPatterns = [
-    /长边\s*[≤<]\s*(\d+)/,
-    /长边\s*(?:少于|不超过)\s*(\d+)/,
-    /最长边\s*[≤<]\s*(\d+)/,
-    /最长边\s*(?:少于|不超过)\s*(\d+)/,
-    /最大边\s*[≤<]\s*(\d+)/,
-    /最大边\s*(?:少于|不超过)\s*(\d+)/,
-    /长度\s*[≤<]\s*(\d+)/,
-    /长度\s*(?:少于|不超过)\s*(\d+)/,
-    /(?:max\s*)?length\s*[≤<]\s*(\d+)/i,
-    /длин[аы]?\s*[≤<]\s*(\d+)/i,
-  ];
-  
-  for (const pattern of lengthPatterns) {
-    const match = dimStr.match(pattern);
-    if (match) {
-      result.maxLength = parseInt(match[1]);
-      break;
-    }
-  }
-
-  // 🔹 打印解析结果
-  // (dimension parsing result used internally)
-
-  return result;
 }
 
 /**
@@ -871,15 +775,25 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
         };
 
         if (fieldMapping.rate < 0) throw new Error("第三方物流表缺少费率列，请检查列映射；原有数据未修改");
+        assertShippingRateCurrency(headers[fieldMapping.rate] || "");
+        const rateCurrencyIndex = headers.findIndex((cell) => /^\s*(?:币种|运费币种|货币|currency|валюта)\s*$/i.test(cell));
         const parsed: ShippingChannel[] = [];
         const idCounter = new Map<string, number>(); // 跟踪ID出现次数
-        let idx = 0;
 
-        for (const row of dataRows) {
+        for (const [idx, row] of dataRows.entries()) {
+          const name = fieldMapping.name >= 0 ? row[fieldMapping.name]?.trim() ?? "" : "";
+          if (isSkippableShippingRow(row, name)) continue;
+          const rateStr = row[fieldMapping.rate] || "";
+          let rate: { fixFee: number; varFeePerGram: number };
           try {
-            const name = fieldMapping.name >= 0 ? row[fieldMapping.name]?.trim() : "";
-            if (isSkippableShippingRow(row, name)) continue;
+            if (rateCurrencyIndex >= 0) assertShippingRateCurrency(row[rateCurrencyIndex] || "");
+            rate = parseShippingRateString(rateStr);
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            throw new Error(`${sheetName || "第三方物流表"} 第 ${headerIdx + idx + 2} 行：${reason}；原有数据未修改`);
+          }
 
+          try {
             const serviceLevel = fieldMapping.serviceLevel >= 0 ? row[fieldMapping.serviceLevel]?.trim() || "" : "";
             let uniqueId = generateShippingUniqueId(name, serviceLevel);
             
@@ -890,11 +804,10 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
             }
             idCounter.set(generateShippingUniqueId(name, serviceLevel), count + 1);
 
-            const rateStr = fieldMapping.rate >= 0 ? row[fieldMapping.rate] || "" : "";
-            const { fixFee, varFeePerGram } = parseShippingRateString(rateStr);
+            const { fixFee, varFeePerGram } = rate;
 
             const dimStr = fieldMapping.dimension >= 0 ? row[fieldMapping.dimension] || "" : "";
-            const { maxSum, maxLength: maxLen } = parseDimensionString(dimStr);
+            const { maxSum, maxLength: maxLen } = parseShippingDimensionLimits(dimStr);
 
             const timeStr = fieldMapping.deliveryTime >= 0 ? row[fieldMapping.deliveryTime] || "" : "";
             const { min: dmin, max: dmax } = parseDeliveryTime(timeStr);
@@ -908,8 +821,8 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
             const minW = fieldMapping.minWeight >= 0 ? normalizeMinWeight(parseEuropeanNumber(row[fieldMapping.minWeight])) : 0;
             const maxW = fieldMapping.maxWeight >= 0 ? normalizeMaxWeight(parseEuropeanNumber(row[fieldMapping.maxWeight])) : 999999;
 
-            const batteryAllowed = fieldMapping.battery >= 0 ? row[fieldMapping.battery]?.includes("允许") || row[fieldMapping.battery]?.toLowerCase().includes("allow") || row[fieldMapping.battery]?.includes("Разрешено") : false;
-            const liquidAllowed = fieldMapping.liquid >= 0 ? row[fieldMapping.liquid]?.includes("允许") || row[fieldMapping.liquid]?.toLowerCase().includes("allow") || row[fieldMapping.liquid]?.includes("Разрешено") : false;
+            const batteryAllowed = fieldMapping.battery >= 0 && isShippingAttributeAllowed(row[fieldMapping.battery]);
+            const liquidAllowed = fieldMapping.liquid >= 0 && isShippingAttributeAllowed(row[fieldMapping.liquid]);
 
             const billingType = fieldMapping.billingType >= 0 ? row[fieldMapping.billingType]?.trim() || "实际重量" : "实际重量";
 
@@ -918,7 +831,6 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
             const rawVolDivisor = fieldMapping.volumetricDivisor >= 0 ? row[fieldMapping.volumetricDivisor] || "" : "";
             const volDivisor = rawVolDivisor ? parseVolumetricDivisorFromRow(rawVolDivisor, billingType) : parseVolumetricDivisorFromBillingType(billingType);
 
-            idx++;
             parsed.push({
               logisticsMode: "thirdParty",
               sourceSheet: sheetName,
@@ -951,7 +863,7 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
               liquidAllowed,
             });
           } catch (error) {
-            console.warn(`[物流解析警告] 第 ${idx + 1} 行解析失败:`, row, error);
+            console.warn(`[物流解析警告] 第 ${headerIdx + idx + 2} 行解析失败:`, row, error);
           }
         }
 
@@ -964,7 +876,11 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
        * Header: Лого, Метод, Рейтинг Ozon, Сроки доставки, ПВЗ, Курьер, Батарейки, ..., Fix, Var, Валюта, Мин. Срок, Макс. срок
        */
       const parseAlternativeShippingFormat = (rawRows: string[][]): ShippingChannel[] => {
-        return parseAlternativeShippingRows(rawRows);
+        const parsed = parseAlternativeShippingRows(rawRows);
+        if (parsed.some(channel => channel.fixFee + channel.varFeePerGram <= 0)) {
+          throw new Error("第三方物流表存在无法识别的费率，原有数据未修改");
+        }
+        return parsed;
       };
 
       if (ext === "xlsx" || ext === "xls") {
@@ -1149,12 +1065,6 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
     ) => {
       const priceRUB = cnyToRub(priceRMB, rubPerCny);
       
-      // 计算体积重
-      const calculateVolWeight = (channel: ShippingChannel): number => {
-        if (!channel.volumetricDivisor || channel.volumetricDivisor === 0) return 0;
-        return (length * width * height / channel.volumetricDivisor) * 1000;
-      };
-      
       const available: ShippingChannel[] = [];
       const unavailable: UnavailableShippingChannel[] = [];
 
@@ -1207,7 +1117,7 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
         });
         
         // 维度五：体积重拦截 (Volume Weight Limit)
-        const volWeight = calculateVolWeight(channel);
+        const { volumetricWeight: volWeight } = parseBillingWeight(channel, length, width, height, weight);
         const volumetricInterceptions = evaluateVolumetricWeightInterceptions(volWeight, channel, interceptionConfig);
         volumetricInterceptions.forEach((reason) => {
           reasons.push(`🚫 体积重超限: ${volWeight.toFixed(0)}g > ${channel.maxWeight}g`);
