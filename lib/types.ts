@@ -2,6 +2,7 @@ import type { ValueLimitCurrency } from "./currency";
 import type { PricingSettings } from "./ozon-pricing";
 import type { ImportVatSettings } from "./import-vat";
 import type { ExchangeRateMode, ExchangeRates } from "./exchange-rates";
+import type { OfficialRateOrigin } from "./official-rate-types";
 
 export type FulfillmentMode = "RFBS" | "FBP";
 export type LogisticsMode = "thirdParty" | "OGL";
@@ -37,6 +38,8 @@ export interface CategoryCommission {
 export interface ShippingChannel {
   logisticsMode?: LogisticsMode;   // 旧数据未标记时按第三方物流处理
   sourceSheet?: string;
+  rateImportFileName?: string;
+  officialRateOrigin?: OfficialRateOrigin;
   id: string;
   name: string;                    // 配送方式名称
   thirdParty: string;              // 第三方物流 (RETS, ZTO, GUOO, etc.)
@@ -241,6 +244,7 @@ export interface CalculationResult {
 
 export interface ImportSummary {
   type: "commission" | "shipping";
+  officialRateOrigin?: OfficialRateOrigin;
   rows: number;
   channels?: number;
   shippingModes?: LogisticsMode[];

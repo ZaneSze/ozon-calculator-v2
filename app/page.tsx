@@ -7,7 +7,7 @@ import { Dashboard } from "@/components/dashboard";
 import { PRICING_RECOMMENDATION_ID } from "@/components/pricing-recommendation-panel";
 import { LogisticsCard } from "@/components/logistics-card";
 import { useDataHub } from "@/lib/data-hub-context";
-import { RotateCcw, Truck, Upload, FileText, Settings, AlertCircle, Clock, Star, WalletCards, X } from "lucide-react";
+import { RotateCcw, Truck, Upload, FileText, Settings, AlertCircle, Clock, Star, WalletCards, X, RefreshCw } from "lucide-react";
 import { ExchangeRateControl } from "@/components/exchange-rate-control";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -63,6 +63,7 @@ import { selectCommissionSheetName } from "@/lib/commission-parsing";
 import { calculateImportVat, IMPORT_VAT_START } from "@/lib/import-vat";
 import { convertCurrency, positiveRate, type ExchangeRateMode, type ExchangeRates } from "@/lib/exchange-rates";
 import { useExchangeQuote } from "@/lib/use-exchange-quote";
+import { OFFICIAL_RATE_KINDS, OFFICIAL_RATE_LABELS, type OfficialRateKind, type OfficialRateOrigin } from "@/lib/official-rate-types";
 import { calculatePricingRecommendations } from "@/lib/pricing-recommendations";
 
 function normalizePricingTarget(value: number | undefined) {
@@ -427,6 +428,9 @@ export default function Home() {
   const [showAllUnavailable, setShowAllUnavailable] = useState(false); // 🔹 显示全部不可用渠道
   const [sortMode, setSortMode] = useState<'cost' | 'time' | 'rating'>('cost'); // 🔹 推荐物流排序模式
   const [dataManagementOpen, setDataManagementOpen] = useState(false); // 🔹 数据管理抽屉状态
+  const [syncingOfficialRates, setSyncingOfficialRates] = useState(false);
+  const [officialRateStatus, setOfficialRateStatus] = useState<Partial<Record<OfficialRateKind, { ok: boolean; message: string }>>>({});
+  const officialSyncRunning = useRef(false);
   const dataManagementRef = useRef<HTMLDivElement>(null);
   const [commissionFileName, setCommissionFileName] = useState<string>("");
   const [shippingFileName, setShippingFileName] = useState<string>("");
@@ -928,6 +932,65 @@ export default function Home() {
     return warning ? `${message}；⚠️ ${warning}` : message;
   }, []);
 
+  const syncOfficialRates = useCallback(async () => {
+    if (officialSyncRunning.current) return;
+    officialSyncRunning.current = true;
+    setSyncingOfficialRates(true);
+    setOfficialRateStatus({});
+    try {
+      const download = async (kind: OfficialRateKind) => {
+        const response = await fetch(`/api/official-rates/${kind}`, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(90_000),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => null);
+          throw new Error(typeof body?.error === "string" ? body.error : "无法获得官网费率文件");
+        }
+        const fileName = response.headers.get("x-rate-filename");
+        const articleUrl = response.headers.get("x-rate-article");
+        const downloadUrl = response.headers.get("x-rate-download");
+        const checkedAt = response.headers.get("x-rate-checked-at");
+        const articleUpdatedAt = response.headers.get("x-rate-article-updated-at") ?? undefined;
+        if (!fileName || !articleUrl || !downloadUrl || !checkedAt) throw new Error("官网费率文件没有完整来源信息");
+        const file = new File([await response.blob()], decodeURIComponent(fileName));
+        return { file, origin: { kind, articleUrl, downloadUrl, checkedAt, articleUpdatedAt } satisfies OfficialRateOrigin };
+      };
+
+      let shippingSave = Promise.resolve();
+      const outcomes = await Promise.all(OFFICIAL_RATE_KINDS.map(async (kind) => {
+        try {
+          const { file, origin } = await download(kind);
+          // 两种物流共享同一条本地记录，串行保存；佣金独立，避免让小表等待大表下载。
+          const importRates = kind === "commission"
+            ? loadCommissionData(file, "overwrite", undefined, origin)
+            : shippingSave.then(() => loadShippingData(file, "overwrite", undefined, origin));
+          if (kind !== "commission") shippingSave = importRates.then(() => undefined, () => undefined);
+          const summary = await importRates;
+          const message = appendImportWarning(kind === "commission"
+            ? `已更新 ${summary.categories} 个类目`
+            : `已更新 ${summary.channels} 条渠道`, summary);
+          setOfficialRateStatus((prev) => ({ ...prev, [kind]: { ok: true, message } }));
+          return true;
+        } catch (error) {
+          const timeout = error instanceof Error && /^(AbortError|TimeoutError)$/.test(error.name);
+          const text = timeout ? "官网请求超时，可稍后重试" : error instanceof Error ? error.message : "无法获取该来源";
+          setOfficialRateStatus((prev) => ({ ...prev, [kind]: { ok: false, message: text } }));
+          return false;
+        }
+      }));
+      const updates = outcomes.filter(Boolean).length;
+      const failures = OFFICIAL_RATE_KINDS.length - updates;
+      setUploadToast({
+        message: failures ? `已更新 ${updates} 项。另有 ${failures} 项未更新，沿用原有费率。` : "已从 Ozon 官网更新佣金、第三方物流和 OGL 费率。",
+        type: updates ? "success" : "error",
+      });
+    } finally {
+      setSyncingOfficialRates(false);
+      officialSyncRunning.current = false;
+    }
+  }, [appendImportWarning, loadCommissionData, loadShippingData]);
+
   // 🔹 佣金表上传处理
   const handleCommissionFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1332,6 +1395,11 @@ export default function Home() {
     const latestImportAt = [importedDataMeta.commission?.importedAt, importedDataMeta.shipping?.importedAt]
       .filter(Boolean)
       .sort((a, b) => new Date(b as string).getTime() - new Date(a as string).getTime())[0] as string | undefined;
+    const officialOrigins = {
+      commission: importedDataMeta.commission?.summary?.officialRateOrigin,
+      thirdParty: shippingData.find((channel) => getLogisticsMode(channel) === "thirdParty" && channel.officialRateOrigin)?.officialRateOrigin,
+      ogl: shippingData.find((channel) => getLogisticsMode(channel) === "OGL" && channel.officialRateOrigin)?.officialRateOrigin,
+    };
     return {
       commissionCategories: commissionData.length,
       shippingChannels: shippingData.length,
@@ -1342,7 +1410,8 @@ export default function Home() {
       shippingImportedAt: importedDataMeta.shipping?.importedAt,
       latestImportAt,
       storageError: importedDataMeta.lastPersistenceError,
-      label: usingDefaultData ? "默认样例数据" : "用户最后导入数据",
+      officialOrigins,
+      label: usingDefaultData ? "默认样例数据" : Object.values(officialOrigins).some(Boolean) ? "含官网同步数据" : "用户最后导入数据",
     };
   }, [commissionData.length, commissionLoaded, importedDataMeta, lastImportSummary, shippingData, shippingLoaded]);
 
@@ -1522,6 +1591,15 @@ export default function Home() {
       plainText: dataStatusText,
     });
 
+    if (!commission && dataStatus.officialOrigins.commission && input.primaryCategory) {
+      alerts.push({
+        id: "official-commission-category-missing",
+        severity: "warning",
+        label: "官网佣金表未匹配当前类目，请重选类目",
+        plainText: "官网佣金表未匹配当前类目，请重选类目。当前利润仍按默认佣金估算。",
+      });
+    }
+
     if (dataStatus.storageError) {
       alerts.push({
         id: `storage-error-${dataStatus.storageError}`,
@@ -1688,17 +1766,20 @@ export default function Home() {
 
     return alerts;
   }, [
+    commission,
     dataStatus.commissionCategories,
     dataStatus.label,
     dataStatus.shippingChannels,
     dataStatus.storageError,
     dataStatus.usingDefaultData,
+    dataStatus.officialOrigins.commission,
     dataStatus.valueCoverage,
     dimensionOrWeightExceeded,
     input.exchangeRate,
     input.fulfillmentMode,
     input.importVat,
     input.profitWarningThreshold,
+    input.primaryCategory,
     input.targetPriceRMB,
     input.valueLimitCurrency,
     input.weight,
@@ -1852,17 +1933,41 @@ export default function Home() {
               </TooltipProvider>
               {/* 下拉内容 */}
               {dataManagementOpen && (
-              <div className="absolute top-full right-0 mt-1 bg-white border rounded shadow-lg z-50 min-w-[220px]">
-                <div className="px-3 py-2 border-b text-xs font-medium text-slate-600">导入</div>
+              <div className="fixed inset-x-2 top-11 z-50 mt-1 max-h-[calc(100dvh-3.5rem)] overflow-y-auto rounded-md border bg-card shadow-lg sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:w-72">
+                <div className="space-y-2 border-b px-3 py-2">
+                  <Button type="button" size="compact" disabled={syncingOfficialRates || mappingDialogOpen} onClick={syncOfficialRates} className="w-full gap-1.5">
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncingOfficialRates ? "animate-spin" : ""}`} aria-hidden="true" />
+                    {syncingOfficialRates ? "正在获取官网费率…" : "获取最新费率"}
+                  </Button>
+                  <div aria-live="polite" className="space-y-1 text-[11px]">
+                    {OFFICIAL_RATE_KINDS.map((kind) => {
+                      const status = officialRateStatus[kind];
+                      const origin = dataStatus.officialOrigins[kind];
+                      return (
+                        <div key={kind} className="flex flex-wrap items-baseline justify-between gap-x-2 text-muted-foreground">
+                          <span>{OFFICIAL_RATE_LABELS[kind]}</span>
+                          <span className={status?.ok === false ? "font-medium text-amber-800" : status?.ok ? "font-medium text-emerald-700" : ""}>
+                            {status ? (status.ok ? status.message : "未更新，沿用原有费率") : syncingOfficialRates ? "等待处理" : origin ? "已从官网同步" : "当前数据"}
+                          </span>
+                          {status?.ok === false && <span className="basis-full break-words">{status.message}</span>}
+                          {origin && <a href={origin.articleUrl} target="_blank" rel="noreferrer" className="basis-full text-primary underline underline-offset-2">
+                            官网来源 · 同步于 {new Date(origin.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
+                          </a>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="px-3 py-2 border-b text-xs font-medium text-slate-600">手动上传</div>
                 <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
                   <Upload className="h-3 w-3 text-blue-600" />
                   <span>导入佣金表</span>
-                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={handleCommissionFileUpload} />
+                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" disabled={syncingOfficialRates} onChange={handleCommissionFileUpload} />
                 </label>
                 <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
                   <Truck className="h-3 w-3 text-green-600" />
                   <span>导入物流表（第三方 / OGL）</span>
-                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={handleShippingFileUpload} />
+                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" disabled={syncingOfficialRates} onChange={handleShippingFileUpload} />
                 </label>
                 <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
                   <FileText className="h-3 w-3 text-purple-600" />
@@ -2197,7 +2302,11 @@ export default function Home() {
               {input.logisticsMode === "OGL" && (
                 <div className="mb-2 rounded-md border border-primary/15 bg-accent p-2 text-xs leading-5 text-foreground">
                   <p>费用 = 运输费（固定费 + 每克运费）+ 电子服务费（货值2%，每票15–200卢布）。Big / Premium Big计抛，其余按实重。</p>
-                  <p>内置费率生效日：{OGL_RATE_DATE}。可上传新表更新；服务可用性以卖家账户为准。</p>
+                  <p>{dataStatus.officialOrigins.ogl
+                    ? "当前使用从官网同步的费率。"
+                    : shippingData.some((channel) => getLogisticsMode(channel) === "OGL" && channel.rateImportFileName) || importedDataMeta.shipping?.summary?.shippingModes?.includes("OGL")
+                      ? "当前使用导入的费率。"
+                      : `内置费率生效日：${OGL_RATE_DATE}。`}服务可用性以卖家账户为准。</p>
                   <a href={OGL_SOURCE_URL} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-2">官方费用规则</a>
                 </div>
               )}

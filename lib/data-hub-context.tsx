@@ -33,6 +33,7 @@ import { getLogisticsMode, isOglSheet, parseOglRows, mergeShippingImport } from 
 import { DEFAULT_OGL_DATA } from "./ogl-default-data";
 import { isSkippableShippingRow, selectShippingSheets } from "./shipping-workbook";
 import { parseEuropeanNumber } from "./number-parsing";
+import type { OfficialRateOrigin } from "./official-rate-types";
 import {
   clearImportedDataset,
   loadImportedDataset,
@@ -206,8 +207,8 @@ interface DataHubContextType {
     shipping: ImportedDatasetMeta | null;
     lastPersistenceError: string | null;
   };
-  loadCommissionData: (file: File, mode?: "overwrite" | "merge", mappingOverride?: Record<string, number>) => Promise<ImportSummary>;
-  loadShippingData: (file: File, mode?: "overwrite" | "merge", mappingOverride?: Record<string, number>) => Promise<ImportSummary>;
+  loadCommissionData: (file: File, mode?: "overwrite" | "merge", mappingOverride?: Record<string, number>, officialOrigin?: OfficialRateOrigin) => Promise<ImportSummary>;
+  loadShippingData: (file: File, mode?: "overwrite" | "merge", mappingOverride?: Record<string, number>, officialOrigin?: OfficialRateOrigin) => Promise<ImportSummary>;
   clearCommissionData: () => void;
   clearShippingData: () => void;
   updateColumnMapping: (type: "commission" | "shipping", mapping: Record<string, number>) => void;
@@ -407,7 +408,12 @@ function parseDeliveryTime(timeStr: string): { min: number; max: number } {
 export function DataHubProvider({ children }: { children: React.ReactNode }) {
   const DATA_VERSION = "v2.5";
   const [commissionData, setCommissionData] = useState<CategoryCommission[]>(DEFAULT_COMMISSION_DATA);
-  const [shippingData, setShippingData] = useState<ShippingChannel[]>([...DEFAULT_SHIPPING_DATA, ...DEFAULT_OGL_DATA]);
+  const [shippingData, setShippingState] = useState<ShippingChannel[]>([...DEFAULT_SHIPPING_DATA, ...DEFAULT_OGL_DATA]);
+  const latestShippingData = useRef(shippingData);
+  const setShippingData = useCallback((data: ShippingChannel[]) => {
+    latestShippingData.current = data;
+    setShippingState(data);
+  }, []);
   const [commissionLoaded, setCommissionLoaded] = useState(true);
   const [shippingLoaded, setShippingLoaded] = useState(true);
   const [columnMapping, setColumnMapping] = useState<ColumnMapping>({
@@ -577,7 +583,7 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [DATA_VERSION]);
+  }, [DATA_VERSION, setShippingData]);
 
   const persistImportedData = useCallback(async (
     type: "commission" | "shipping",
@@ -630,12 +636,17 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
    * 加载佣金数据（CSV 或 XLSX）
    * 核心改进：智能寻找真实表头行
    */
-  const loadCommissionData = useCallback(async (file: File, _mode: "overwrite" | "merge" = "overwrite", mappingOverride?: Record<string, number>) => {
+  const loadCommissionData = useCallback(async (file: File, _mode: "overwrite" | "merge" = "overwrite", mappingOverride?: Record<string, number>, officialOrigin?: OfficialRateOrigin) => {
     return new Promise<ImportSummary>((resolve, reject) => {
       const ext = file.name.split(".").pop()?.toLowerCase();
 
       const parseRows = (rawRows: string[][], sheetName?: string) => {
-        return parseCommissionWorkbookRows(rawRows, sheetName, mappingOverride);
+        const parsed = parseCommissionWorkbookRows(rawRows, sheetName, mappingOverride);
+        if (!parsed.length) throw new Error("未识别到有效佣金类目，原有费率未修改");
+        if (officialOrigin && (officialOrigin.kind !== "commission" || parsed.some(({ sourceMeta }) =>
+          sourceMeta?.rfbsRates?.length !== 3 || sourceMeta?.fbpRates?.length !== 3
+        ))) throw new Error("官网文件缺少中国卖家的 RFBS / FBP 三档佣金，原有费率未修改");
+        return parsed;
       };
 
       if (ext === "csv") {
@@ -650,6 +661,7 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
               setCommissionLoaded(true);
               const summary: ImportSummary = {
                 type: "commission",
+                officialRateOrigin: officialOrigin,
                 rows: rawRows.length,
                 categories: parsed.length,
                 commissionTierMapped: countCommissionTiers(parsed, "RFBS") + countCommissionTiers(parsed, "FBP"),
@@ -687,6 +699,7 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
             setCommissionLoaded(true);
             const summary: ImportSummary = {
               type: "commission",
+              officialRateOrigin: officialOrigin,
               rows: rawRows.length,
               categories: parsed.length,
               commissionSheetName: firstSheetName,
@@ -721,12 +734,13 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
    * @param file 上传的文件
    * @param mode 加载模式：overwrite（覆盖，默认）或 merge（并存更新）
    */
-  const loadShippingData = useCallback(async (file: File, mode: "overwrite" | "merge" = "overwrite", mappingOverride?: Record<string, number>) => {
+  const loadShippingData = useCallback(async (file: File, mode: "overwrite" | "merge" = "overwrite", mappingOverride?: Record<string, number>, officialOrigin?: OfficialRateOrigin) => {
     return new Promise<ImportSummary>((resolve, reject) => {
       const ext = file.name.split(".").pop()?.toLowerCase();
 
       const makeShippingSummary = (rawRows: string[][], finalData: ShippingChannel[]): ImportSummary => ({
         type: "shipping",
+        officialRateOrigin: officialOrigin,
         rows: rawRows.length,
         channels: finalData.length,
         shippingModes: [...new Set(finalData.map(getLogisticsMode))],
@@ -736,6 +750,13 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
         deliveryTimeMapped: finalData.filter((ch) => ch.deliveryTimeMin > 0 || ch.deliveryTimeMax > 0).length,
         volumetricMapped: finalData.filter((ch) => ch.volumetricDivisor && ch.volumetricDivisor > 0).length,
       });
+
+      const withRateOrigin = (parsed: ShippingChannel[]): ShippingChannel[] => {
+        const requiredMode = officialOrigin?.kind === "ogl" ? "OGL" : "thirdParty";
+        const valid = !officialOrigin ? parsed : officialOrigin.kind === "commission" ? [] : parsed.filter((channel) => getLogisticsMode(channel) === requiredMode);
+        if (!valid.length) throw new Error("官网文件中没有识别到该类型的物流渠道，原有费率未修改");
+        return valid.map((channel) => ({ ...channel, rateImportFileName: file.name, officialRateOrigin: officialOrigin }));
+      };
 
       const parseShippingRows = (rawRows: string[][], sheetName?: string): ShippingChannel[] => {
         if (isOglSheet(rawRows, sheetName)) return parseOglRows(rawRows, sheetName);
@@ -894,19 +915,23 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
               name,
               rows: XLSX.utils.sheet_to_json<string[]>(workbook.Sheets[name], { header: 1, defval: "", raw: false }),
             })));
-            if (!sheets.length) throw new Error("未找到可解析的物流工作表");
+            const relevantSheets = officialOrigin ? sheets.filter(({ name, rows }) =>
+              officialOrigin.kind === "ogl" ? isOglSheet(rows, name) : !isOglSheet(rows, name)
+            ) : sheets;
+            if (!relevantSheets.length) throw new Error("未找到该类型的物流工作表，原有费率未修改");
             const rawRows: string[][] = [];
-            const parsed = sheets.flatMap(({ name: sheetName, rows }) => {
+            const parsed = relevantSheets.flatMap(({ name: sheetName, rows }) => {
               rawRows.push(...rows);
               const channels = parseShippingRows(rows, sheetName);
               if (!channels.length) throw new Error(`${sheetName}未识别到有效渠道，原有数据未修改`);
               return channels;
             });
-            const finalData = mergeShippingImport(shippingData, parsed, mode);
+            const identified = withRateOrigin(parsed);
+            const finalData = mergeShippingImport(latestShippingData.current, identified, mode);
 
             setShippingData(finalData);
             setShippingLoaded(true);
-            const summary = makeShippingSummary(rawRows, parsed);
+            const summary = makeShippingSummary(rawRows, identified);
             const persistenceWarning = await persistImportedData("shipping", finalData, summary, file.name);
             if (persistenceWarning) {
               summary.warnings = [...(summary.warnings || []), persistenceWarning];
@@ -926,9 +951,9 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
           complete: async (results) => {
             try {
               const rawRows = results.data as string[][];
-              const parsed = parseShippingRows(rawRows);
+              const parsed = withRateOrigin(parseShippingRows(rawRows));
 
-              const finalData = mergeShippingImport(shippingData, parsed, mode);
+              const finalData = mergeShippingImport(latestShippingData.current, parsed, mode);
 
               setShippingData(finalData);
               setShippingLoaded(true);
@@ -949,7 +974,7 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
         reject(new Error("不支持的文件格式，请上传 .csv 或 .xlsx 文件"));
       }
     });
-  }, [persistImportedData, shippingData]);
+  }, [persistImportedData, setShippingData]);
 
   /**
    * 清除佣金数据
