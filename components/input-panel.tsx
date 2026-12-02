@@ -66,7 +66,7 @@ interface InputPanelProps {
   onApplyTwentyPercent: () => void;
   onOpenPricingRecommendations: () => void;
   onReset?: () => void; // 一键重置回调
-  afterSalesCosts?: CalculationResult["costs"];
+  calculatedCosts: CalculationResult["costs"];
   afterSalesSentLossReady?: boolean;
   // 广告风控数据
   adRiskControl?: {
@@ -220,7 +220,7 @@ function Section({
   );
 }
 
-export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, onOpenPricingRecommendations, onReset, adRiskControl, afterSalesCosts, afterSalesSentLossReady, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
+export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, onOpenPricingRecommendations, onReset, adRiskControl, calculatedCosts, afterSalesSentLossReady, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
   const { getCategories } = useDataHub();
   const categories = useMemo(() => getCategories(), [getCategories]);
   const [categorySearch, setCategorySearch] = useState("");
@@ -242,9 +242,6 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
   // 仅当：1) 选中的渠道支持计抛 2) 计费重 > 实重 时显示
   const isVolumetricWarning = selectedBillingInfo?.isVolumetric === true;
   const volWarningActive = isVolumetricWarning && (selectedBillingInfo?.billingWeight || 0) > (selectedBillingInfo?.actualWeight || 0);
-  const billingWeight = selectedBillingInfo?.billingWeight || 0;
-  const actualWeight = selectedBillingInfo?.actualWeight || input.weight;
-  const volumetricWeight = selectedBillingInfo?.volumetricWeight || 0;
   const divisor = selectedBillingInfo?.divisor ?? 12000;
 
   const updateField = <K extends keyof CalculationInput>(key: K, value: CalculationInput[K]) => {
@@ -351,26 +348,31 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
     ads: false,
     tax: false,
   });
+  const [sectionsRestored, setSectionsRestored] = useState(false);
 
   // 🔹 挂载后从 localStorage 恢复折叠状态（避免 SSR 水合不匹配）
   useEffect(() => {
     try {
       const saved = localStorage.getItem("input-panel-sections-v2");
-      if (saved) setOpenSections(JSON.parse(saved));
+      const parsed = saved && JSON.parse(saved);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        setOpenSections((defaults) => Object.fromEntries(
+          Object.entries(defaults).map(([id, fallback]) => [id, typeof parsed[id] === "boolean" ? parsed[id] : fallback])
+        ));
+      }
     } catch { /* 忽略解析错误 */ }
+    setSectionsRestored(true);
   }, []);
 
   // 🔹 持久化折叠状态
   useEffect(() => {
-    localStorage.setItem("input-panel-sections-v2", JSON.stringify(openSections));
-  }, [openSections]);
+    if (!sectionsRestored) return;
+    try {
+      localStorage.setItem("input-panel-sections-v2", JSON.stringify(openSections));
+    } catch { /* 浏览器存储不可用时保留本次页面状态。 */ }
+  }, [openSections, sectionsRestored]);
 
   const cpcBillingMode = input.cpcBillingMode || "bidCvr";
-  const cpcSalesCostRMB = input.targetPriceRMB > 0 ? input.targetPriceRMB * ((input.cpcSalesPercent || 0) / 100) : 0;
-  const starPlanCostRMB = input.starPlanEnabled && input.targetPriceRMB > 0 ? input.targetPriceRMB * ((input.starPlanRate ?? 1.5) / 100) : 0;
-  const ozonPremiumCostRMB = input.ozonPremiumEnabled && input.targetPriceRMB > 0 ? input.targetPriceRMB * ((input.ozonPremiumRate ?? 2.5) / 100) : 0;
-  const cpcBidCostRUB = input.cpcConversionRate > 0 ? input.cpcBid / (input.cpcConversionRate / 100) : 0;
-  const cpcBidCostRMB = input.exchangeRate > 0 ? cpcBidCostRUB / input.exchangeRate : 0;
   const priceRates = { rubPerCny: input.exchangeRate, rubPerEur: input.importVat?.rubPerEur };
   const changeRivalCurrency = (currency: "RMB" | "RUB") => {
     if (currency === rivalCurrency) return;
@@ -383,7 +385,712 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
   return (
     <div className="space-y-2.5 pr-1">
 
-      {/* 模块 1：定价与目标利润率（高频置顶） */}
+      <Section
+        id="product"
+        title="商品与尺寸"
+        summary={(
+          <span className="inline-flex min-w-0 items-center gap-1">
+            <span className="truncate">{input.length}×{input.width}×{input.height}cm ·</span>
+            <WeightWithKg weightG={input.weight} />
+          </span>
+        )}
+        icon={<Package className="h-4 w-4" />}
+        openSections={openSections}
+        setOpenSections={setOpenSections}
+        defaultOpen
+      >
+        <div className="space-y-2.5">
+          <div className="relative space-y-1.5"
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setCategorySearchFocused(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && showCategorySearchResults) {
+                event.preventDefault();
+                categorySearchInputRef.current?.focus();
+                setCategorySearchFocused(false);
+              }
+              if (event.key === "ArrowDown" && event.target === categorySearchInputRef.current && showCategorySearchResults) {
+                const first = event.currentTarget.querySelector<HTMLButtonElement>("button");
+                if (first) { event.preventDefault(); first.focus(); }
+              }
+            }}>
+            <Label htmlFor="category-search" className="text-xs font-semibold">类目搜索</Label>
+            <Input id="category-search"
+              ref={categorySearchInputRef}
+              type="text"
+              value={categorySearch}
+              onChange={(event) => {
+                setCategorySearch(event.target.value);
+                setCategorySearchFocused(true);
+              }}
+              onFocus={() => setCategorySearchFocused(true)}
+              className="h-8 text-sm"
+              placeholder="搜索类目（多词用空格分隔）"
+              autoComplete="off"
+            />
+            {showCategorySearchResults && (
+              <div className="absolute left-0 top-full z-[60] mt-1 max-h-80 w-full overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-xl">
+                {categorySearchResults.length > 0 ? (
+                  <div className="space-y-1">
+                    {categorySearchResults.map((result) => (
+                      <button
+                        key={result.id}
+                        type="button"
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                        }}
+                        onClick={() => {
+                          handleCategorySearchSelect(result);
+                        }}
+                        className="flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent focus:bg-accent focus:outline-none"
+                      >
+                        <span className="mt-0.5 shrink-0 rounded border border-primary/30 bg-accent px-1.5 py-0.5 text-[10px] font-bold text-primary">
+                          {result.level}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block whitespace-normal break-words text-xs font-bold leading-snug text-foreground">
+                            {result.matchedLabel}
+                          </span>
+                          <span className="mt-0.5 block whitespace-normal break-words text-[10px] leading-snug text-muted-foreground">
+                            {result.pathLabel}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="px-2 py-3 text-center text-xs text-muted-foreground">未找到匹配类目</div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className={`grid gap-2 ${showTertiaryCategory ? "grid-cols-1 xl:grid-cols-2" : "grid-cols-2"}`}>
+            <div className={`space-y-1 ${showTertiaryCategory ? "xl:col-span-1" : ""}`}>
+              <Label htmlFor="primary-category" className="text-xs">一级类目</Label>
+              <Select value={input.primaryCategory} onValueChange={handlePrimaryCategoryChange}>
+                <SelectTrigger id="primary-category" className="h-auto min-h-8 items-start py-1.5 text-left text-xs [&>span]:line-clamp-2 [&>span]:whitespace-normal [&>span]:break-words [&>span]:leading-snug">
+                  <SelectValue placeholder="选择一级类目" />
+                </SelectTrigger>
+                <SelectContent className="w-[min(28rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)]">
+                  {categories.map((cat) => (
+                    <SelectItem key={cat.primary} value={cat.primary} className="whitespace-normal break-words leading-snug">
+                      {cat.primary}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className={`space-y-1 ${showTertiaryCategory ? "xl:col-span-1" : ""}`}>
+              <Label htmlFor="secondary-category" className="text-xs">二级类目</Label>
+              <Select
+                value={input.secondaryCategory}
+                onValueChange={handleSecondaryCategoryChange}
+              >
+                <SelectTrigger id="secondary-category" className="h-auto min-h-8 items-start py-1.5 text-left text-xs [&>span]:line-clamp-2 [&>span]:whitespace-normal [&>span]:break-words [&>span]:leading-snug">
+                  <SelectValue placeholder="选择二级类目" />
+                </SelectTrigger>
+                <SelectContent className="w-[min(38rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)]">
+                  {selectedCategory?.secondary.map((sec) => (
+                    <SelectItem key={sec.name} value={sec.name} className="whitespace-normal break-words leading-snug">
+                      {sec.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {showTertiaryCategory && (
+              <div className="space-y-1 xl:col-span-2">
+                <Label htmlFor="tertiary-category" className="text-xs">三级类目</Label>
+                <Select
+                  value={input.tertiaryCategory || selectedSecondaryCategory?.tertiary[0] || ""}
+                  onValueChange={(v) => updateField("tertiaryCategory", v)}
+                >
+                  <SelectTrigger id="tertiary-category" className="h-auto min-h-8 items-start py-1.5 text-left text-xs [&>span]:line-clamp-2 [&>span]:whitespace-normal [&>span]:break-words [&>span]:leading-snug">
+                    <SelectValue placeholder="选择三级类目" />
+                  </SelectTrigger>
+                  <SelectContent className="w-[min(42rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)]">
+                    {selectedSecondaryCategory?.tertiary.map((ter) => (
+                      <SelectItem key={ter} value={ter} className="whitespace-normal break-words leading-snug">
+                        {ter}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="package-weight" className="text-xs">实际物理重量 (g)</Label>
+            <Input id="package-weight"
+              type="number"
+              min="0"
+              step="1"
+              value={input.weight || input.weight === 0 ? input.weight : ""}
+              onChange={(e) => updateField("weight", parseFloat(e.target.value) || 0)}
+              className="h-8 text-sm tabular-nums"
+            />
+            <div className="text-[11px] text-muted-foreground">
+              当前重量：<WeightWithKg weightG={input.weight} />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div className="space-y-1">
+              <Label htmlFor="package-length" className="text-xs">长 (cm)</Label>
+              <Input id="package-length"
+                type="number"
+                min="0"
+                step="0.1"
+                value={input.length || input.length === 0 ? input.length : ""}
+                onChange={(e) => updateField("length", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="package-width" className="text-xs">宽 (cm)</Label>
+              <Input id="package-width"
+                type="number"
+                min="0"
+                step="0.1"
+                value={input.width || input.width === 0 ? input.width : ""}
+                onChange={(e) => updateField("width", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="package-height" className="text-xs">高 (cm)</Label>
+              <Input id="package-height"
+                type="number"
+                min="0"
+                step="0.1"
+                value={input.height || input.height === 0 ? input.height : ""}
+                onChange={(e) => updateField("height", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            {volWarningActive && selectedBillingInfo && (
+              <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div className="flex-1">
+                  <div className="text-xs font-bold text-amber-800">⚠️ 计抛预警</div>
+                  <div className="mt-1 text-xs text-amber-700">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span>抛重</span>
+                      <span className="rounded bg-amber-200 px-1.5 font-bold">
+                        <WeightWithKg weightG={selectedBillingInfo.volumetricWeight} kgClassName="text-amber-700/75" />
+                      </span>
+                      <span>&gt; 实重</span>
+                      <span className="rounded bg-amber-200 px-1.5 font-bold">
+                        <WeightWithKg weightG={selectedBillingInfo.actualWeight} kgClassName="text-amber-700/75" />
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1">
+                      <span>计费重:</span>
+                      <span className="font-bold">
+                        <WeightWithKg weightG={selectedBillingInfo.billingWeight} kgClassName="text-amber-700/75" />
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1 rounded bg-amber-50 p-1 text-[10px] text-amber-600">
+                    <span className="font-mono">{input.length}×{input.width}×{input.height} / {divisor} × 1000 =</span>
+                    <WeightWithKg weightG={selectedBillingInfo.volumetricWeight} kgClassName="text-amber-700/75" />
+                  </div>
+                </div>
+              </div>
+            )}
+            {!volWarningActive && input.weight > 0 && selectedBillingInfo && (
+              <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                <span>当前渠道按{selectedBillingInfo.mode}计费，计费重</span>
+                <WeightWithKg weightG={selectedBillingInfo.billingWeight} />
+              </div>
+            )}
+            {!selectedBillingInfo && input.weight > 0 && (
+              <p className="text-[11px] text-muted-foreground">匹配到物流渠道后显示计费重量。</p>
+            )}
+          </div>
+
+          {/* 真实滑动开关：带电 / 含液 */}
+          <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-secondary p-2">
+            <label className="flex cursor-pointer items-center justify-between gap-2">
+              <span className="text-xs font-semibold">带电</span>
+              <span className="inline-flex items-center gap-1.5">
+                <Switch
+                  aria-label="是否带电"
+                  checked={input.hasBattery}
+                  onCheckedChange={(checked) => updateField("hasBattery", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.hasBattery ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.hasBattery ? "开" : "关"}
+                </span>
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-center justify-between gap-2">
+              <span className="text-xs font-semibold">含液</span>
+              <span className="inline-flex items-center gap-1.5">
+                <Switch
+                  aria-label="是否含液"
+                  checked={input.hasLiquid}
+                  onCheckedChange={(checked) => updateField("hasLiquid", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.hasLiquid ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.hasLiquid ? "开" : "关"}
+                </span>
+              </span>
+            </label>
+          </div>
+        </div>
+      </Section>
+
+      <Section
+        id="cost"
+        title="采购与履约成本"
+        summary={`采购 ¥${input.purchaseCost || 0} · ${input.afterSales ? (input.afterSales.mode === "detailed" ? "精细售后" : "总体售后") : `退货 ${input.returnRate || 0}%`} · 提现${input.withdrawalFee}%`}
+        icon={<DollarSign className="h-4 w-4" />}
+        openSections={openSections}
+        setOpenSections={setOpenSections}
+        defaultOpen
+      >
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <Label htmlFor="purchase-cost" className="text-xs">采购成本 (¥)</Label>
+              <Input id="purchase-cost"
+                type="number"
+                min="0"
+                step="0.01"
+                value={numberInputValue(input.purchaseCost)}
+                onChange={(e) => updateField("purchaseCost", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="domestic-shipping" className="text-xs">国内头程 (¥)</Label>
+              <Input id="domestic-shipping"
+                type="number"
+                min="0"
+                step="0.01"
+                value={numberInputValue(input.domesticShipping)}
+                onChange={(e) => updateField("domesticShipping", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="packaging-fee" className="text-xs">包装杂费 (¥)</Label>
+              <Input id="packaging-fee"
+                type="number"
+                min="0"
+                step="0.01"
+                value={numberInputValue(input.packagingFee)}
+                onChange={(e) => updateField("packagingFee", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="multi-item-count" className="text-xs">多件装数量</Label>
+              <Input id="multi-item-count"
+                type="number"
+                min="1"
+                max="100"
+                step="1"
+                value={input.multiItemCount || 1}
+                onChange={(e) => updateField("multiItemCount", Math.max(1, parseInt(e.target.value) || 1))}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <Label className="text-xs">提现费率 (%)</Label>
+              <Input
+                type="number"
+                min="0"
+                max="100"
+                step="0.1"
+                value={numberInputValue(input.withdrawalFee)}
+                onChange={(e) => updateField("withdrawalFee", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">支付手续费 (%)</Label>
+              <Input
+                type="number"
+                min="0"
+                max="100"
+                step="0.1"
+                value={numberInputValue(input.paymentFee)}
+                onChange={(e) => updateField("paymentFee", parseFloat(e.target.value) || 0)}
+                className="h-8 text-sm tabular-nums"
+              />
+            </div>
+          </div>
+
+          <AfterSalesOptions input={input} costs={calculatedCosts} sentLossReady={afterSalesSentLossReady}
+            onChange={(settings) => updateField("afterSales", settings)} />
+        </div>
+      </Section>
+
+      <Section
+        id="ads"
+        title="广告推广"
+        summary={(
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            <StatusColor on={input.cpaEnabled} label="CPA" />
+            <span className="text-muted-foreground/50">/</span>
+            <StatusColor on={input.cpcEnabled} label="CPC" />
+            <span className="text-muted-foreground/50">/</span>
+            <StatusColor on={input.starPlanEnabled} label="星星" />
+            <span className="text-muted-foreground/50">/</span>
+            <StatusColor on={input.ozonPremiumEnabled} label="Premium" />
+          </span>
+        )}
+        icon={<Megaphone className="h-4 w-4" />}
+        openSections={openSections}
+        setOpenSections={setOpenSections}
+        defaultOpen={false}
+      >
+        <div className="space-y-2.5">
+          {/* CPA */}
+          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
+            <div className="flex items-center justify-between">
+              <Label className="text-xs font-semibold">按订单推广 (CPA)</Label>
+              <span className="inline-flex items-center gap-2">
+                <Switch
+                  aria-label={input.cpaEnabled ? "关闭CPA广告" : "开启CPA广告"}
+                  checked={input.cpaEnabled}
+                  onCheckedChange={(checked) => updateField("cpaEnabled", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.cpaEnabled ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.cpaEnabled ? "已开启" : "已关闭"}
+                </span>
+              </span>
+            </div>
+            <div className={`transition-opacity ${input.cpaEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  value={numberInputValue(input.cpaRate)}
+                  onChange={(e) => updateField("cpaRate", parseFloat(e.target.value) || 0)}
+                  className="h-8 w-20 text-sm tabular-nums"
+                  disabled={!input.cpaEnabled}
+                />
+                <span className="text-xs text-muted-foreground">%</span>
+                {input.cpaEnabled && input.cpaRate > 0 && (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-800">
+                    预计 CPA ¥{calculatedCosts.cpaCost.toFixed(2)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* CPC */}
+          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
+            <div className="flex items-center justify-between">
+              <Label className="text-xs font-semibold">按点击推广 (CPC)</Label>
+              <span className="inline-flex items-center gap-2">
+                <Switch
+                  aria-label={input.cpcEnabled ? "关闭CPC广告" : "开启CPC广告"}
+                  checked={input.cpcEnabled}
+                  onCheckedChange={(checked) => updateField("cpcEnabled", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.cpcEnabled ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.cpcEnabled ? "已开启" : "已关闭"}
+                </span>
+              </span>
+            </div>
+            <div className={`space-y-2 transition-opacity ${input.cpcEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
+              <div className="seg-tray grid w-full grid-cols-2">
+                <Button
+                  type="button"
+                  variant="segmented"
+                  size="xs"
+                  data-active={cpcBillingMode === "bidCvr"}
+                  onClick={() => updateField("cpcBillingMode", "bidCvr")}
+                  disabled={!input.cpcEnabled}
+                >
+                  竞价/CVR
+                </Button>
+                <Button
+                  type="button"
+                  variant="segmented"
+                  size="xs"
+                  data-active={cpcBillingMode === "salesPercent"}
+                  onClick={() => updateField("cpcBillingMode", "salesPercent")}
+                  disabled={!input.cpcEnabled}
+                >
+                  销售额比例
+                </Button>
+              </div>
+
+              {cpcBillingMode === "salesPercent" ? (
+                <div className="space-y-1">
+                  <Label className="text-xs text-muted-foreground">销售额目标占比</Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={numberInputValue(input.cpcSalesPercent)}
+                      onChange={(e) => updateField("cpcSalesPercent", parseFloat(e.target.value) || 0)}
+                      className="h-8 text-sm tabular-nums"
+                      disabled={!input.cpcEnabled}
+                    />
+                    <span className="text-xs text-muted-foreground">%</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-xs text-muted-foreground">单次竞价 (₽)</Label>
+                    <div className="relative">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-medium text-muted-foreground">₽</span>
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        value={numberInputValue(input.cpcBid)}
+                        onChange={(e) => updateField("cpcBid", parseFloat(e.target.value) || 0)}
+                        className="h-8 pl-6 text-sm tabular-nums"
+                        disabled={!input.cpcEnabled}
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs text-muted-foreground">转化率 CVR (%)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={numberInputValue(input.cpcConversionRate)}
+                      onChange={(e) => updateField("cpcConversionRate", parseFloat(e.target.value) || 0)}
+                      className="h-8 text-sm tabular-nums"
+                      disabled={!input.cpcEnabled}
+                    />
+                  </div>
+                </div>
+              )}
+              {input.cpcEnabled && (
+                <p className="rounded bg-accent px-2 py-1 text-xs text-primary tabular-nums">
+                  每笔下单分摊 CPC ¥{calculatedCosts.cpcCost.toFixed(2)}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* 星星计划 */}
+          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <Label className="text-xs font-semibold">星星计划</Label>
+                <div className="mt-0.5 text-[10px] leading-snug text-muted-foreground">
+                  支持信用卡分期或积分购买，平台按销售额扣点
+                </div>
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                <Switch
+                  aria-label={input.starPlanEnabled ? "关闭星星计划" : "开启星星计划"}
+                  checked={input.starPlanEnabled}
+                  onCheckedChange={(checked) => updateField("starPlanEnabled", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.starPlanEnabled ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.starPlanEnabled ? "已开启" : "已关闭"}
+                </span>
+              </span>
+            </div>
+            <div className={`transition-opacity ${input.starPlanEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.1"
+                  value={numberInputValue(input.starPlanRate ?? 1.5)}
+                  onChange={(e) => updateField("starPlanRate", parseFloat(e.target.value) || 0)}
+                  className="h-8 text-sm tabular-nums"
+                  disabled={!input.starPlanEnabled}
+                />
+                <span className="text-xs text-muted-foreground">%</span>
+                {input.starPlanEnabled && (input.starPlanRate ?? 0) > 0 && (
+                  <span className="rounded bg-card px-1.5 py-0.5 text-xs font-medium text-primary">
+                    扣费: ¥{calculatedCosts.starPlanFee.toFixed(2)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Ozon Premium */}
+          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <Label className="text-xs font-semibold">Ozon Premium 订阅</Label>
+                <div className="mt-0.5 text-[10px] leading-snug text-muted-foreground">
+                  卖家开通 Premium 后，平台按销售额扣点
+                </div>
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                <Switch
+                  aria-label={input.ozonPremiumEnabled ? "关闭 Ozon Premium" : "开启 Ozon Premium"}
+                  checked={input.ozonPremiumEnabled}
+                  onCheckedChange={(checked) => updateField("ozonPremiumEnabled", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.ozonPremiumEnabled ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.ozonPremiumEnabled ? "已开启" : "已关闭"}
+                </span>
+              </span>
+            </div>
+            <div className={`transition-opacity ${input.ozonPremiumEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.1"
+                  value={numberInputValue(input.ozonPremiumRate ?? 2.5)}
+                  onChange={(e) => updateField("ozonPremiumRate", parseFloat(e.target.value) || 0)}
+                  className="h-8 text-sm tabular-nums"
+                  disabled={!input.ozonPremiumEnabled}
+                />
+                <span className="text-xs text-muted-foreground">%</span>
+                {input.ozonPremiumEnabled && (input.ozonPremiumRate ?? 0) > 0 && (
+                  <span className="rounded bg-card px-1.5 py-0.5 text-xs font-medium text-primary">
+                    扣费: ¥{calculatedCosts.ozonPremiumFee.toFixed(2)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 广告风控面板 */}
+          {adRiskControl && (input.cpaEnabled || input.cpcEnabled || input.starPlanEnabled || input.ozonPremiumEnabled) && (
+            <div className="space-y-2 border-t border-border pt-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground">保本 ACOS:</span>
+                <span className="font-semibold tabular-nums">{adRiskControl.breakEvenACOS.toFixed(1)}%</span>
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground">当前 ACOS:</span>
+                <span className={`font-semibold tabular-nums ${adRiskControl.isOverBudget ? "text-red-600" : ""}`}>
+                  {adRiskControl.currentACOS.toFixed(1)}%
+                </span>
+              </div>
+              {adRiskControl.isOverBudget && (
+                <div className="flex items-start gap-1.5 rounded border border-red-200 bg-red-50 px-2 py-2 text-xs text-red-600">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="font-medium">当前 ACOS 已超过保本 ACOS，需降广告或提售价。</span>
+                </div>
+              )}
+              {input.cpcEnabled && cpcBillingMode === "bidCvr" && adRiskControl.cvrSensitivity && adRiskControl.cvrSensitivity.costReduction > 0 && (
+                <div className="rounded border border-emerald-200 bg-emerald-50 px-2 py-2 text-xs text-emerald-700">
+                  💡 提示：若转化率 (CVR) 提升 1%，单均转化成本将下降 ¥{adRiskControl.cvrSensitivity.costReduction.toFixed(2)}
+                  {adRiskControl.cvrSensitivity.profitIncreasePercent > 0 && (
+                    <span>，净利润提升 {adRiskControl.cvrSensitivity.profitIncreasePercent.toFixed(1)}%</span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Section>
+
+      <Section
+        id="tax"
+        title="税费配置"
+        summary={(
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            <StatusColor on={Boolean(input.importVat?.enabled)} label="俄VAT" />
+            <span className="text-muted-foreground/50">/</span>
+            <StatusColor on={resolveCustomsDutyEnabled(input.importVat)} label="关税" />
+            <span className="text-muted-foreground/50">/</span>
+            <StatusColor on={input.taxEnabled} label="国内税" />
+          </span>
+        )}
+        icon={<Receipt className="h-4 w-4" />}
+        openSections={openSections}
+        setOpenSections={setOpenSections}
+        defaultOpen={false}
+      >
+        <div className="space-y-2.5">
+          <ImportVatFields input={input} onChange={(settings) => updateField("importVat", settings)} onOpenExchangeRates={onOpenExchangeRates} />
+
+          {/* 其他税务模拟 */}
+          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <Label className="text-xs font-semibold">企业自身税费模拟</Label>
+                <div className={`mt-0.5 text-[10px] ${input.taxEnabled ? "text-emerald-700" : "text-muted-foreground"}`}>
+                  {input.taxEnabled ? "已开启：额外计入下列模拟税费" : "已关闭：俄罗斯进口税费按上方设置独立计入"}
+                </div>
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                <Switch
+                  aria-label={input.taxEnabled ? "关闭税务模拟" : "开启税务模拟"}
+                  checked={input.taxEnabled}
+                  onCheckedChange={(checked) => updateField("taxEnabled", checked)}
+                />
+                <span className={`text-[11px] font-bold ${input.taxEnabled ? "text-primary" : "text-muted-foreground"}`}>
+                  {input.taxEnabled ? "已开启" : "已关闭"}
+                </span>
+              </span>
+            </div>
+            <div className={`grid grid-cols-2 gap-2 ${input.taxEnabled ? "opacity-100" : "opacity-45"}`}>
+              <div className="space-y-1">
+                <Label htmlFor="business-vat-rate" className="text-xs text-muted-foreground">国内 VAT 模拟税率 (%)</Label>
+                <Input
+                  id="business-vat-rate"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.1"
+                  value={numberInputValue(input.vatRate)}
+                  onChange={(e) => updateField("vatRate", parseFloat(e.target.value) || 0)}
+                  className="h-8 text-sm tabular-nums"
+                  disabled={!input.taxEnabled || input.businessTaxRMB !== undefined}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="business-income-tax" className="text-xs text-muted-foreground">企业所得税率 (%)</Label>
+                <Input
+                  id="business-income-tax"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.1"
+                  value={numberInputValue(input.corporateTaxRate)}
+                  onChange={(e) => updateField("corporateTaxRate", parseFloat(e.target.value) || 0)}
+                  className="h-8 text-sm tabular-nums"
+                  disabled={!input.taxEnabled}
+                />
+              </div>
+            </div>
+            {input.taxEnabled && (
+              <div className="space-y-1">
+                <Label htmlFor="business-unit-tax" className="text-xs text-muted-foreground">每件自填营业税费（¥，选填）</Label>
+                <Input id="business-unit-tax" type="number" min="0" step="0.01" value={input.businessTaxRMB ?? ""}
+                  onChange={(event) => {
+                    const amount = event.target.valueAsNumber;
+                    updateField("businessTaxRMB", Number.isFinite(amount) && amount >= 0 ? amount : undefined);
+                  }} className="h-8" />
+                <p className="text-xs text-muted-foreground">填写后使用每件税费金额，企业所得税率仍可单独模拟。</p>
+              </div>
+            )}
+          </div>
+        </div>
+      </Section>
+
       <Section
         id="pricing"
         title="定价与目标利润率"
@@ -605,730 +1312,6 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
               )}
             </div>
           </details>
-        </div>
-      </Section>
-
-      {/* 模块 2：商品属性与尺寸 */}
-      <Section
-        id="product"
-        title="商品与尺寸"
-        summary={(
-          <span className="inline-flex min-w-0 items-center gap-1">
-            <span className="truncate">{input.length}×{input.width}×{input.height}cm ·</span>
-            <WeightWithKg weightG={input.weight} />
-          </span>
-        )}
-        icon={<Package className="h-4 w-4" />}
-        openSections={openSections}
-        setOpenSections={setOpenSections}
-        defaultOpen
-      >
-        <div className="space-y-2.5">
-          <div className="relative space-y-1.5">
-            <Label className="text-xs font-semibold">类目搜索</Label>
-            <Input
-              ref={categorySearchInputRef}
-              type="text"
-              value={categorySearch}
-              onChange={(event) => {
-                setCategorySearch(event.target.value);
-                setCategorySearchFocused(true);
-              }}
-              onFocus={() => setCategorySearchFocused(true)}
-              onBlur={() => setCategorySearchFocused(false)}
-              className="h-8 text-sm"
-              placeholder="搜索类目（多词用空格分隔）"
-              autoComplete="off"
-            />
-            {showCategorySearchResults && (
-              <div className="absolute left-0 top-full z-[60] mt-1 max-h-80 w-[min(42rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-xl">
-                {categorySearchResults.length > 0 ? (
-                  <div className="space-y-1">
-                    {categorySearchResults.map((result) => (
-                      <button
-                        key={result.id}
-                        type="button"
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                        }}
-                        onClick={() => {
-                          handleCategorySearchSelect(result);
-                        }}
-                        className="flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent focus:bg-accent focus:outline-none"
-                      >
-                        <span className="mt-0.5 shrink-0 rounded border border-primary/30 bg-accent px-1.5 py-0.5 text-[10px] font-bold text-primary">
-                          {result.level}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block whitespace-normal break-words text-xs font-bold leading-snug text-foreground">
-                            {result.matchedLabel}
-                          </span>
-                          <span className="mt-0.5 block whitespace-normal break-words text-[10px] leading-snug text-muted-foreground">
-                            {result.pathLabel}
-                          </span>
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="px-2 py-3 text-center text-xs text-muted-foreground">未找到匹配类目</div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className={`grid gap-2 ${showTertiaryCategory ? "grid-cols-1 xl:grid-cols-2" : "grid-cols-2"}`}>
-            <div className={`space-y-1 ${showTertiaryCategory ? "xl:col-span-1" : ""}`}>
-              <Label className="text-xs">一级类目</Label>
-              <Select value={input.primaryCategory} onValueChange={handlePrimaryCategoryChange}>
-                <SelectTrigger className="h-auto min-h-8 items-start py-1.5 text-left text-xs [&>span]:line-clamp-2 [&>span]:whitespace-normal [&>span]:break-words [&>span]:leading-snug">
-                  <SelectValue placeholder="选择一级类目" />
-                </SelectTrigger>
-                <SelectContent className="w-[min(28rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)]">
-                  {categories.map((cat) => (
-                    <SelectItem key={cat.primary} value={cat.primary} className="whitespace-normal break-words leading-snug">
-                      {cat.primary}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className={`space-y-1 ${showTertiaryCategory ? "xl:col-span-1" : ""}`}>
-              <Label className="text-xs">二级类目</Label>
-              <Select
-                value={input.secondaryCategory}
-                onValueChange={handleSecondaryCategoryChange}
-              >
-                <SelectTrigger className="h-auto min-h-8 items-start py-1.5 text-left text-xs [&>span]:line-clamp-2 [&>span]:whitespace-normal [&>span]:break-words [&>span]:leading-snug">
-                  <SelectValue placeholder="选择二级类目" />
-                </SelectTrigger>
-                <SelectContent className="w-[min(38rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)]">
-                  {selectedCategory?.secondary.map((sec) => (
-                    <SelectItem key={sec.name} value={sec.name} className="whitespace-normal break-words leading-snug">
-                      {sec.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            {showTertiaryCategory && (
-              <div className="space-y-1 xl:col-span-2">
-                <Label className="text-xs">三级类目</Label>
-                <Select
-                  value={input.tertiaryCategory || selectedSecondaryCategory?.tertiary[0] || ""}
-                  onValueChange={(v) => updateField("tertiaryCategory", v)}
-                >
-                  <SelectTrigger className="h-auto min-h-8 items-start py-1.5 text-left text-xs [&>span]:line-clamp-2 [&>span]:whitespace-normal [&>span]:break-words [&>span]:leading-snug">
-                    <SelectValue placeholder="选择三级类目" />
-                  </SelectTrigger>
-                  <SelectContent className="w-[min(42rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)]">
-                    {selectedSecondaryCategory?.tertiary.map((ter) => (
-                      <SelectItem key={ter} value={ter} className="whitespace-normal break-words leading-snug">
-                        {ter}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-3 gap-2">
-            <div className="space-y-1">
-              <Label className="text-xs">长 (cm)</Label>
-              <Input
-                type="number"
-                min="0"
-                step="0.1"
-                value={input.length || input.length === 0 ? input.length : ""}
-                onChange={(e) => updateField("length", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">宽 (cm)</Label>
-              <Input
-                type="number"
-                min="0"
-                step="0.1"
-                value={input.width || input.width === 0 ? input.width : ""}
-                onChange={(e) => updateField("width", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">高 (cm)</Label>
-              <Input
-                type="number"
-                min="0"
-                step="0.1"
-                value={input.height || input.height === 0 ? input.height : ""}
-                onChange={(e) => updateField("height", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label className="text-xs">实际物理重量 (g)</Label>
-            <Input
-              type="number"
-              min="0"
-              step="1"
-              value={input.weight || input.weight === 0 ? input.weight : ""}
-              onChange={(e) => updateField("weight", parseFloat(e.target.value) || 0)}
-              className="h-8 text-sm tabular-nums"
-            />
-            <div className="text-[11px] text-muted-foreground">
-              当前重量：<WeightWithKg weightG={input.weight} />
-            </div>
-            {volWarningActive && selectedBillingInfo && (
-              <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-2">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <div className="flex-1">
-                  <div className="text-xs font-bold text-amber-800">⚠️ 计抛预警</div>
-                  <div className="mt-1 text-xs text-amber-700">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span>抛重</span>
-                      <span className="rounded bg-amber-200 px-1.5 font-bold">
-                        <WeightWithKg weightG={selectedBillingInfo.volumetricWeight} kgClassName="text-amber-700/75" />
-                      </span>
-                      <span>&gt; 实重</span>
-                      <span className="rounded bg-amber-200 px-1.5 font-bold">
-                        <WeightWithKg weightG={selectedBillingInfo.actualWeight} kgClassName="text-amber-700/75" />
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1">
-                      <span>计费重:</span>
-                      <span className="font-bold">
-                        <WeightWithKg weightG={selectedBillingInfo.billingWeight} kgClassName="text-amber-700/75" />
-                      </span>
-                    </div>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1 rounded bg-amber-50 p-1 text-[10px] text-amber-600">
-                    <span className="font-mono">{input.length}×{input.width}×{input.height} / {divisor} × 1000 =</span>
-                    <WeightWithKg weightG={selectedBillingInfo.volumetricWeight} kgClassName="text-amber-700/75" />
-                  </div>
-                </div>
-              </div>
-            )}
-            {!volWarningActive && input.weight > 0 && selectedBillingInfo && (
-              <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                <span>抛重</span>
-                <WeightWithKg weightG={selectedBillingInfo.volumetricWeight} />
-                <span>≤ 实重</span>
-                <WeightWithKg weightG={selectedBillingInfo.actualWeight} />
-                <span>，按实重计费</span>
-              </div>
-            )}
-            {!selectedBillingInfo && input.weight > 0 && (
-              <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                <span>抛重</span>
-                <WeightWithKg weightG={input.length * input.width * input.height / 12000 * 1000} />
-                <span>≤ 实重</span>
-                <WeightWithKg weightG={input.weight} />
-              </div>
-            )}
-          </div>
-
-          {/* 真实滑动开关：带电 / 含液 */}
-          <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-secondary p-2">
-            <label className="flex cursor-pointer items-center justify-between gap-2">
-              <span className="text-xs font-semibold">带电</span>
-              <span className="inline-flex items-center gap-1.5">
-                <Switch
-                  aria-label="是否带电"
-                  checked={input.hasBattery}
-                  onCheckedChange={(checked) => updateField("hasBattery", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.hasBattery ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.hasBattery ? "开" : "关"}
-                </span>
-              </span>
-            </label>
-            <label className="flex cursor-pointer items-center justify-between gap-2">
-              <span className="text-xs font-semibold">含液</span>
-              <span className="inline-flex items-center gap-1.5">
-                <Switch
-                  aria-label="是否含液"
-                  checked={input.hasLiquid}
-                  onCheckedChange={(checked) => updateField("hasLiquid", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.hasLiquid ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.hasLiquid ? "开" : "关"}
-                </span>
-              </span>
-            </label>
-          </div>
-        </div>
-      </Section>
-
-      {/* 模块 3：采购与履约成本（含从顶栏迁入的提现与支付费率） */}
-      <Section
-        id="cost"
-        title="采购与履约成本"
-        summary={`采购 ¥${input.purchaseCost || 0} · ${input.afterSales ? (input.afterSales.mode === "detailed" ? "精细售后" : "总体售后") : `退货 ${input.returnRate || 0}%`} · 提现${input.withdrawalFee}%`}
-        icon={<DollarSign className="h-4 w-4" />}
-        openSections={openSections}
-        setOpenSections={setOpenSections}
-        defaultOpen
-      >
-        <div className="space-y-2.5">
-          <div className="grid grid-cols-2 gap-2">
-            <div className="space-y-1">
-              <Label className="text-xs">采购成本 (¥)</Label>
-              <Input
-                type="number"
-                min="0"
-                step="0.01"
-                value={numberInputValue(input.purchaseCost)}
-                onChange={(e) => updateField("purchaseCost", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">国内头程 (¥)</Label>
-              <Input
-                type="number"
-                min="0"
-                step="0.01"
-                value={numberInputValue(input.domesticShipping)}
-                onChange={(e) => updateField("domesticShipping", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">包装杂费 (¥)</Label>
-              <Input
-                type="number"
-                min="0"
-                step="0.01"
-                value={numberInputValue(input.packagingFee)}
-                onChange={(e) => updateField("packagingFee", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">多件装数量</Label>
-              <Input
-                type="number"
-                min="1"
-                max="100"
-                step="1"
-                value={input.multiItemCount || 1}
-                onChange={(e) => updateField("multiItemCount", Math.max(1, parseInt(e.target.value) || 1))}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <div className="space-y-1">
-              <Label className="text-xs">提现费率 (%)</Label>
-              <Input
-                type="number"
-                min="0"
-                max="100"
-                step="0.1"
-                value={numberInputValue(input.withdrawalFee)}
-                onChange={(e) => updateField("withdrawalFee", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs">支付手续费 (%)</Label>
-              <Input
-                type="number"
-                min="0"
-                max="100"
-                step="0.1"
-                value={numberInputValue(input.paymentFee)}
-                onChange={(e) => updateField("paymentFee", parseFloat(e.target.value) || 0)}
-                className="h-8 text-sm tabular-nums"
-              />
-            </div>
-          </div>
-
-          <AfterSalesOptions input={input} costs={afterSalesCosts} sentLossReady={afterSalesSentLossReady}
-            onChange={(settings) => updateField("afterSales", settings)} />
-        </div>
-      </Section>
-
-      {/* 模块 4：广告推广（默认折叠，真实拨动开关 + CPC 双模式） */}
-      <Section
-        id="ads"
-        title="广告推广"
-        summary={(
-          <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <StatusColor on={input.cpaEnabled} label="CPA" />
-            <span className="text-muted-foreground/50">/</span>
-            <StatusColor on={input.cpcEnabled} label="CPC" />
-            <span className="text-muted-foreground/50">/</span>
-            <StatusColor on={input.starPlanEnabled} label="星星" />
-            <span className="text-muted-foreground/50">/</span>
-            <StatusColor on={input.ozonPremiumEnabled} label="Premium" />
-          </span>
-        )}
-        icon={<Megaphone className="h-4 w-4" />}
-        openSections={openSections}
-        setOpenSections={setOpenSections}
-        defaultOpen={false}
-      >
-        <div className="space-y-2.5">
-          {/* CPA */}
-          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
-            <div className="flex items-center justify-between">
-              <Label className="text-xs font-semibold">按订单推广 (CPA)</Label>
-              <span className="inline-flex items-center gap-2">
-                <Switch
-                  aria-label={input.cpaEnabled ? "关闭CPA广告" : "开启CPA广告"}
-                  checked={input.cpaEnabled}
-                  onCheckedChange={(checked) => updateField("cpaEnabled", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.cpaEnabled ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.cpaEnabled ? "已开启" : "已关闭"}
-                </span>
-              </span>
-            </div>
-            <div className={`transition-opacity ${input.cpaEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.5"
-                  value={numberInputValue(input.cpaRate)}
-                  onChange={(e) => updateField("cpaRate", parseFloat(e.target.value) || 0)}
-                  className="h-8 w-20 text-sm tabular-nums"
-                  disabled={!input.cpaEnabled}
-                />
-                <span className="text-xs text-muted-foreground">%</span>
-                {input.cpaEnabled && input.cpaRate > 0 && (
-                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-800">
-                    广告费: {input.cpaRate}%×售价
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* CPC */}
-          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
-            <div className="flex items-center justify-between">
-              <Label className="text-xs font-semibold">按点击推广 (CPC)</Label>
-              <span className="inline-flex items-center gap-2">
-                <Switch
-                  aria-label={input.cpcEnabled ? "关闭CPC广告" : "开启CPC广告"}
-                  checked={input.cpcEnabled}
-                  onCheckedChange={(checked) => updateField("cpcEnabled", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.cpcEnabled ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.cpcEnabled ? "已开启" : "已关闭"}
-                </span>
-              </span>
-            </div>
-            <div className={`space-y-2 transition-opacity ${input.cpcEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
-              <div className="seg-tray grid w-full grid-cols-2">
-                <Button
-                  type="button"
-                  variant="segmented"
-                  size="xs"
-                  data-active={cpcBillingMode === "bidCvr"}
-                  onClick={() => updateField("cpcBillingMode", "bidCvr")}
-                  disabled={!input.cpcEnabled}
-                >
-                  竞价/CVR
-                </Button>
-                <Button
-                  type="button"
-                  variant="segmented"
-                  size="xs"
-                  data-active={cpcBillingMode === "salesPercent"}
-                  onClick={() => updateField("cpcBillingMode", "salesPercent")}
-                  disabled={!input.cpcEnabled}
-                >
-                  销售额比例
-                </Button>
-              </div>
-
-              {cpcBillingMode === "salesPercent" ? (
-                <div className="space-y-1">
-                  <Label className="text-xs text-muted-foreground">销售额目标占比</Label>
-                  <div className="flex items-center gap-2">
-                    <Input
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.1"
-                      value={numberInputValue(input.cpcSalesPercent)}
-                      onChange={(e) => updateField("cpcSalesPercent", parseFloat(e.target.value) || 0)}
-                      className="h-8 text-sm tabular-nums"
-                      disabled={!input.cpcEnabled}
-                    />
-                    <span className="text-xs text-muted-foreground">%</span>
-                  </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="space-y-1">
-                    <Label className="text-xs text-muted-foreground">单次竞价 (₽)</Label>
-                    <div className="relative">
-                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-medium text-muted-foreground">₽</span>
-                      <Input
-                        type="number"
-                        min="0"
-                        step="0.1"
-                        value={numberInputValue(input.cpcBid)}
-                        onChange={(e) => updateField("cpcBid", parseFloat(e.target.value) || 0)}
-                        className="h-8 pl-6 text-sm tabular-nums"
-                        disabled={!input.cpcEnabled}
-                      />
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs text-muted-foreground">转化率 CVR (%)</Label>
-                    <Input
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.1"
-                      value={numberInputValue(input.cpcConversionRate)}
-                      onChange={(e) => updateField("cpcConversionRate", parseFloat(e.target.value) || 0)}
-                      className="h-8 text-sm tabular-nums"
-                      disabled={!input.cpcEnabled}
-                    />
-                  </div>
-                </div>
-              )}
-              {input.cpcEnabled && cpcBillingMode === "bidCvr" && input.cpcBid > 0 && input.cpcConversionRate > 0 && (
-                <div className="flex items-center gap-1 rounded bg-accent px-2 py-1 text-xs text-primary">
-                  <TooltipProvider>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span className="cursor-help font-semibold">单均转化成本</span>
-                      </TooltipTrigger>
-                      <TooltipContent side="top" sideOffset={8} className="z-[9999] max-w-xs border border-border bg-popover p-3 shadow-lg">
-                        <div className="space-y-1">
-                          <p className="text-sm font-medium">单均转化成本 / Cost Per Conversion</p>
-                          <p className="text-xs text-muted-foreground">
-                            每获得一个订单所需的广告花费（卢布）。计算公式：单次竞价(₽) ÷ 转化率，再折算为人民币
-                          </p>
-                        </div>
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                  <span className="tabular-nums">: ₽{cpcBidCostRUB.toFixed(2)} (≈¥{cpcBidCostRMB.toFixed(2)})</span>
-                </div>
-              )}
-              {input.cpcEnabled && cpcBillingMode === "salesPercent" && input.cpcSalesPercent > 0 && (
-                <div className="flex flex-wrap items-center gap-1 rounded bg-accent px-2 py-1 text-xs text-primary">
-                  <span className="font-semibold">单均广告成本</span>
-                  <span className="tabular-nums">: ¥{cpcSalesCostRMB.toFixed(2)}</span>
-                  <span className="tabular-nums">ACOS {input.cpcSalesPercent.toFixed(1)}%</span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* 星星计划 */}
-          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <Label className="text-xs font-semibold">星星计划</Label>
-                <div className="mt-0.5 text-[10px] leading-snug text-muted-foreground">
-                  支持信用卡分期或积分购买，平台按销售额扣点
-                </div>
-              </div>
-              <span className="inline-flex shrink-0 items-center gap-2">
-                <Switch
-                  aria-label={input.starPlanEnabled ? "关闭星星计划" : "开启星星计划"}
-                  checked={input.starPlanEnabled}
-                  onCheckedChange={(checked) => updateField("starPlanEnabled", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.starPlanEnabled ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.starPlanEnabled ? "已开启" : "已关闭"}
-                </span>
-              </span>
-            </div>
-            <div className={`transition-opacity ${input.starPlanEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.1"
-                  value={numberInputValue(input.starPlanRate ?? 1.5)}
-                  onChange={(e) => updateField("starPlanRate", parseFloat(e.target.value) || 0)}
-                  className="h-8 text-sm tabular-nums"
-                  disabled={!input.starPlanEnabled}
-                />
-                <span className="text-xs text-muted-foreground">%</span>
-                {input.starPlanEnabled && (input.starPlanRate ?? 0) > 0 && (
-                  <span className="rounded bg-card px-1.5 py-0.5 text-xs font-medium text-primary">
-                    扣费: ¥{starPlanCostRMB.toFixed(2)}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Ozon Premium */}
-          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <Label className="text-xs font-semibold">Ozon Premium 订阅</Label>
-                <div className="mt-0.5 text-[10px] leading-snug text-muted-foreground">
-                  卖家开通 Premium 后，平台按销售额扣点
-                </div>
-              </div>
-              <span className="inline-flex shrink-0 items-center gap-2">
-                <Switch
-                  aria-label={input.ozonPremiumEnabled ? "关闭 Ozon Premium" : "开启 Ozon Premium"}
-                  checked={input.ozonPremiumEnabled}
-                  onCheckedChange={(checked) => updateField("ozonPremiumEnabled", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.ozonPremiumEnabled ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.ozonPremiumEnabled ? "已开启" : "已关闭"}
-                </span>
-              </span>
-            </div>
-            <div className={`transition-opacity ${input.ozonPremiumEnabled ? "opacity-100" : "pointer-events-none opacity-45"}`}>
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.1"
-                  value={numberInputValue(input.ozonPremiumRate ?? 2.5)}
-                  onChange={(e) => updateField("ozonPremiumRate", parseFloat(e.target.value) || 0)}
-                  className="h-8 text-sm tabular-nums"
-                  disabled={!input.ozonPremiumEnabled}
-                />
-                <span className="text-xs text-muted-foreground">%</span>
-                {input.ozonPremiumEnabled && (input.ozonPremiumRate ?? 0) > 0 && (
-                  <span className="rounded bg-card px-1.5 py-0.5 text-xs font-medium text-primary">
-                    扣费: ¥{ozonPremiumCostRMB.toFixed(2)}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* 广告风控面板 */}
-          {adRiskControl && (input.cpaEnabled || input.cpcEnabled || input.starPlanEnabled || input.ozonPremiumEnabled) && (
-            <div className="space-y-2 border-t border-border pt-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-muted-foreground">保本 ACOS:</span>
-                <span className="font-semibold tabular-nums">{adRiskControl.breakEvenACOS.toFixed(1)}%</span>
-              </div>
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-muted-foreground">当前 ACOS:</span>
-                <span className={`font-semibold tabular-nums ${adRiskControl.isOverBudget ? "text-red-600" : ""}`}>
-                  {adRiskControl.currentACOS.toFixed(1)}%
-                </span>
-              </div>
-              {adRiskControl.isOverBudget && (
-                <div className="flex items-start gap-1.5 rounded border border-red-200 bg-red-50 px-2 py-2 text-xs text-red-600">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <span className="font-medium">当前 ACOS 已超过保本 ACOS，需降广告或提售价。</span>
-                </div>
-              )}
-              {input.cpcEnabled && cpcBillingMode === "bidCvr" && adRiskControl.cvrSensitivity && adRiskControl.cvrSensitivity.costReduction > 0 && (
-                <div className="rounded border border-emerald-200 bg-emerald-50 px-2 py-2 text-xs text-emerald-700">
-                  💡 提示：若转化率 (CVR) 提升 1%，单均转化成本将下降 ¥{adRiskControl.cvrSensitivity.costReduction.toFixed(2)}
-                  {adRiskControl.cvrSensitivity.profitIncreasePercent > 0 && (
-                    <span>，净利润提升 {adRiskControl.cvrSensitivity.profitIncreasePercent.toFixed(1)}%</span>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </Section>
-
-      {/* 模块 5：税费配置（默认折叠，展开即见完整 200欧关税/新旧规 + 国内税） */}
-      <Section
-        id="tax"
-        title="税费配置"
-        summary={(
-          <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <StatusColor on={Boolean(input.importVat?.enabled)} label="俄VAT" />
-            <span className="text-muted-foreground/50">/</span>
-            <StatusColor on={resolveCustomsDutyEnabled(input.importVat)} label="关税" />
-            <span className="text-muted-foreground/50">/</span>
-            <StatusColor on={input.taxEnabled} label="国内税" />
-          </span>
-        )}
-        icon={<Receipt className="h-4 w-4" />}
-        openSections={openSections}
-        setOpenSections={setOpenSections}
-        defaultOpen={false}
-      >
-        <div className="space-y-2.5">
-          <ImportVatFields input={input} onChange={(settings) => updateField("importVat", settings)} onOpenExchangeRates={onOpenExchangeRates} />
-
-          {/* 其他税务模拟 */}
-          <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
-            <div className="flex items-center justify-between">
-              <div>
-                <Label className="text-xs font-semibold">企业自身税费模拟</Label>
-                <div className={`mt-0.5 text-[10px] ${input.taxEnabled ? "text-emerald-700" : "text-muted-foreground"}`}>
-                  {input.taxEnabled ? "已开启：额外计入下列模拟税费" : "已关闭：俄罗斯进口税费按上方设置独立计入"}
-                </div>
-              </div>
-              <span className="inline-flex shrink-0 items-center gap-2">
-                <Switch
-                  aria-label={input.taxEnabled ? "关闭税务模拟" : "开启税务模拟"}
-                  checked={input.taxEnabled}
-                  onCheckedChange={(checked) => updateField("taxEnabled", checked)}
-                />
-                <span className={`text-[11px] font-bold ${input.taxEnabled ? "text-primary" : "text-muted-foreground"}`}>
-                  {input.taxEnabled ? "已开启" : "已关闭"}
-                </span>
-              </span>
-            </div>
-            <div className={`grid grid-cols-2 gap-2 ${input.taxEnabled ? "opacity-100" : "opacity-45"}`}>
-              <div className="space-y-1">
-                <Label htmlFor="business-vat-rate" className="text-xs text-muted-foreground">国内 VAT 模拟税率 (%)</Label>
-                <Input
-                  id="business-vat-rate"
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.1"
-                  value={numberInputValue(input.vatRate)}
-                  onChange={(e) => updateField("vatRate", parseFloat(e.target.value) || 0)}
-                  className="h-8 text-sm tabular-nums"
-                  disabled={!input.taxEnabled || input.businessTaxRMB !== undefined}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="business-income-tax" className="text-xs text-muted-foreground">企业所得税率 (%)</Label>
-                <Input
-                  id="business-income-tax"
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.1"
-                  value={numberInputValue(input.corporateTaxRate)}
-                  onChange={(e) => updateField("corporateTaxRate", parseFloat(e.target.value) || 0)}
-                  className="h-8 text-sm tabular-nums"
-                  disabled={!input.taxEnabled}
-                />
-              </div>
-            </div>
-            {input.taxEnabled && (
-              <div className="space-y-1">
-                <Label htmlFor="business-unit-tax" className="text-xs text-muted-foreground">每件自填营业税费（¥，选填）</Label>
-                <Input id="business-unit-tax" type="number" min="0" step="0.01" value={input.businessTaxRMB ?? ""}
-                  onChange={(event) => {
-                    const amount = event.target.valueAsNumber;
-                    updateField("businessTaxRMB", Number.isFinite(amount) && amount >= 0 ? amount : undefined);
-                  }} className="h-8" />
-                <p className="text-xs text-muted-foreground">填写后使用每件税费金额，企业所得税率仍可单独模拟。</p>
-              </div>
-            )}
-          </div>
         </div>
       </Section>
     </div>

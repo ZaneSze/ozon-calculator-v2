@@ -2314,7 +2314,7 @@ export default function Home() {
                   onApplyTwentyPercent={applyTwentyPercentTarget}
                   onOpenPricingRecommendations={openPricingRecommendations}
                   adRiskControl={result.adRiskControl}
-                  afterSalesCosts={result.costs}
+                  calculatedCosts={result.costs}
                   afterSalesSentLossReady={input.targetPriceRMB > 0 && Boolean(selectedChannel)
                     && Boolean(result.importCustoms && !isImportTaxPending(result.importCustoms.basis))}
                   shippingData={shippingData}
