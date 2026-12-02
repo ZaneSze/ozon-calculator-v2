@@ -67,7 +67,7 @@ import { getLogisticsMode, OGL_SOURCE_URL, OGL_RATE_DATE } from "@/lib/ogl";
 import { getShippingValueRange } from "@/lib/shipping-eligibility";
 import { selectShippingSheets } from "@/lib/shipping-workbook";
 import { selectCommissionSheetName } from "@/lib/commission-parsing";
-import { calculateImportVat, importTaxPendingMessage, isImportTaxPending, resolveCustomsDutyEnabled } from "@/lib/import-vat";
+import { calculateImportVat, importTaxPendingMessage, isImportTaxPending, resolveCustomsDutyEnabled, resolveCustomsDutyMode } from "@/lib/import-vat";
 import { convertCurrency, positiveRate, type ExchangeRateMode, type ExchangeRates } from "@/lib/exchange-rates";
 import { useExchangeQuote } from "@/lib/use-exchange-quote";
 import { OFFICIAL_RATE_KINDS, OFFICIAL_RATE_LABELS, type OfficialRateKind, type OfficialRateOrigin } from "@/lib/official-rate-types";
@@ -276,6 +276,13 @@ function getRiskLevel(result: CalculationResult | null, availableCount: number, 
   if (!result || availableCount === 0 || (result.afterSales?.netProfit ?? result.netProfit) < 0 || result.adRiskControl?.isOverBudget) return "高";
   if (hasVolumetric || (result.afterSales?.profitMargin ?? result.profitMargin) < 10 || result.warnings.length > 0) return "中";
   return "低";
+}
+
+function getPlanningMetrics(result: CalculationResult) {
+  const profit = result.afterSales?.netProfit ?? result.netProfit;
+  const margin = result.afterSales?.profitMargin ?? result.profitMargin;
+  const cost = result.afterSales ? result.afterSales.expectedRevenue - profit : result.costs.total;
+  return { profit, margin, roi: cost > 0 ? profit / cost * 100 : 0 };
 }
 
 // 🔹 工具函数：导出配置
@@ -625,7 +632,7 @@ export default function Home() {
 
   // 🔹 推荐物流排序：按费用/时效/评分排序（定义在 channelCosts 之后，见下方）
 
-  const getRecommendedChannel = useCallback((channels: ShippingChannel[]) => {
+  const sortAvailableChannels = useCallback((channels: ShippingChannel[]) => {
     const sorted = [...channels];
     switch (sortMode) {
       case "cost":
@@ -645,8 +652,9 @@ export default function Home() {
         sorted.sort((a, b) => (b.ozonRating || 0) - (a.ozonRating || 0));
         break;
     }
-    return sorted[0] || null;
+    return sorted;
   }, [input.height, input.length, input.weight, input.width, input.listingFees?.backendPriceRMB, input.targetPriceRMB, input.exchangeRate, effectiveRubPerCny, sortMode]);
+  const sortedAvailableChannels = useMemo(() => sortAvailableChannels(shippingChannels.available), [shippingChannels.available, sortAvailableChannels]);
 
   useEffect(() => {
     if (!selectedChannelId) return;
@@ -662,8 +670,8 @@ export default function Home() {
       const ch = shippingChannels.available.find((c) => c.id === selectedChannelId);
       if (ch) return ch;
     }
-    return getRecommendedChannel(shippingChannels.available);
-  }, [selectedChannelId, shippingChannels.available, getRecommendedChannel]);
+    return sortedAvailableChannels[0] ?? null;
+  }, [selectedChannelId, shippingChannels.available, sortedAvailableChannels]);
 
   // 🔹 创建计算用的 input（使用实际 RUB/CNY 汇率）
   const effectiveInput = useMemo(() => {
@@ -680,10 +688,13 @@ export default function Home() {
     () => performFullCalculation(effectiveInput, commission, selectedChannel),
     [effectiveInput, commission, selectedChannel]
   );
-  const planningProfit = result.afterSales?.netProfit ?? result.netProfit;
-  const planningMargin = result.afterSales?.profitMargin ?? result.profitMargin;
-  const planningCost = result.afterSales ? result.afterSales.expectedRevenue - planningProfit : result.costs.total;
-  const planningRoi = planningCost > 0 ? planningProfit / planningCost * 100 : 0;
+  const { profit: planningProfit, margin: planningMargin, roi: planningRoi } = getPlanningMetrics(result);
+  const signedEstimateIssue = !commission ? "佣金费率待确认"
+    : !selectedChannel ? "暂无匹配物流，运费待估"
+      : result.importCustoms && isImportTaxPending(result.importCustoms.basis)
+        ? importTaxPendingMessage(result.importCustoms.basis) ?? "进口税费待估"
+        : null;
+  const profitEstimateIssue = signedEstimateIssue ?? result.afterSalesIssue ?? getAfterSalesIssue(input.afterSales, input.weight);
   
   const recommendationChannels = useMemo(() => {
     // 尺寸、重量和禁运条件保持不变，只纳入当前可发或仅因货值被拦截的渠道。
@@ -694,7 +705,7 @@ export default function Home() {
     return [...baseShippingChannels.available, ...blockedByValue].filter(({ id }) => visibleIds.has(id));
   }, [baseShippingChannels, pricingChannels]);
   const targetMargin = lockedMargin ?? normalizePricingTarget(input.pricingTargetMargin);
-  const recommendationIssue = getAfterSalesIssue(input.afterSales) ?? (!commission
+  const recommendationIssue = getAfterSalesIssue(input.afterSales, input.weight) ?? (!commission
     ? "请先选定已匹配佣金的类目。"
     : [input.length, input.width, input.height, input.weight].some((value) => !positiveRate(value))
       ? "请先填写包装尺寸和实重。"
@@ -753,19 +764,22 @@ export default function Home() {
         ...effectiveInput,
         targetPriceRMB: getRiskAdjustedRevenueRMB(priceRMB, input.exchangeRateBuffer),
       }, commission, selectedChannel) : null;
-      return { priceRMB, priceRUB, profit: quote?.afterSales?.netProfit ?? quote?.netProfit ?? null, commissionRate: quote?.commissionRate ?? null };
+      const pending = quote && (isImportTaxPending(quote.importVat.basis) || quote.afterSalesIssue);
+      return { priceRMB, priceRUB, profit: pending ? null : quote?.afterSales?.netProfit ?? quote?.netProfit ?? null, commissionRate: quote?.commissionRate ?? null };
     });
   }, [commission, effectiveInput, input.exchangeRate, input.exchangeRateBuffer, input.listingFees?.backendPriceRMB, input.targetPriceRMB, input.valueLimitCurrency, selectedChannel]);
 
   const stressTest = useMemo(() => ({
-    at5PercentDrop: calculateSettlementScenario(effectiveInput, commission, selectedChannel, effectiveRubPerCny * 1.05).profit,
-    at10PercentDrop: calculateSettlementScenario(effectiveInput, commission, selectedChannel, effectiveRubPerCny * 1.10).profit,
+    at5PercentDrop: calculateSettlementScenario(effectiveInput, commission, selectedChannel, effectiveRubPerCny * 1.05),
+    at10PercentDrop: calculateSettlementScenario(effectiveInput, commission, selectedChannel, effectiveRubPerCny * 1.10),
   }), [commission, effectiveInput, effectiveRubPerCny, selectedChannel]);
 
   // 多件装利润
   const multiItemProfit = useMemo(() => {
     const count = Math.floor(input.multiItemCount || 1);
-    if (!commission || count < 2 || input.targetPriceRMB <= 0 || input.weight <= 0) return null;
+    if (count < 2) return null;
+    if (!commission) return { issue: "请先确认佣金费率。", profit: null };
+    if (input.targetPriceRMB <= 0 || input.weight <= 0) return { issue: "请填写有效售价和商品实重。", profit: null };
     const { length, width, height, weight } = getMultiItemParcel(input, count);
     const backend = positiveRate(input.listingFees?.backendPriceRMB);
     const eligible = getShippingChannels(length, width, height, weight, input.targetPriceRMB * count,
@@ -778,10 +792,19 @@ export default function Home() {
     const backendRub = cnyToRub((backend ?? input.targetPriceRMB) * count, input.exchangeRate);
     const totalFee = (channel: ShippingChannel) => calculateShippingCost(channel, billable(channel))
       + calculateListingElectronicFee(channel, backendRub, effectiveInput.exchangeRate);
-    const channel = channels.find(({ id }) => id === selectedChannel?.id) ?? channels.sort((a, b) => totalFee(a) - totalFee(b))[0];
-    if (!channel) return null;
-    const calculated = calculateMultiItemProfit(count, effectiveInput, channel, commission);
-    return "error" in calculated ? null : { ...calculated, channelName: channel.name };
+    const preferred = channels.find(({ id }) => id === selectedChannel?.id);
+    const ordered = channels.filter(({ id }) => id !== preferred?.id).sort((a, b) => totalFee(a) - totalFee(b));
+    if (preferred) ordered.unshift(preferred);
+    let issue = "暂无符合整单货值、尺寸和重量的渠道。";
+    for (const channel of ordered) {
+      const calculated = calculateMultiItemProfit(count, effectiveInput, channel, commission);
+      if ("error" in calculated) {
+        issue = calculated.error ?? issue;
+        continue;
+      }
+      return { issue: null, profit: { ...calculated, channelName: channel.name } };
+    }
+    return { issue, profit: null };
   }, [commission, effectiveInput, getShippingChannels, input, pricingChannels, providers, selectedChannel]);
 
   const handleSelectChannel = useCallback((channel: ShippingChannel) => {
@@ -1069,6 +1092,8 @@ export default function Home() {
         importVat: baseInput.importVat && {
           ...baseInput.importVat, rubPerEur: rates.rubPerEur,
           customsValueEUR: undefined, customsWeightGrams: undefined,
+          dutyMode: row.customsDutyRMB === undefined ? resolveCustomsDutyMode(baseInput.importVat) : "manual",
+          customsDutyRMB: row.customsDutyRMB,
         },
         valueLimitCurrency: row.valueLimitCurrency || baseInput.valueLimitCurrency,
         designatedProviders: baseInput.designatedProviders || [],
@@ -1078,8 +1103,8 @@ export default function Home() {
       const weightError = !positiveRate(row.weight) ? "缺少有效的商品实重" : undefined;
       const taxError = importTaxPendingMessage(calculateImportVat(rowInput, rowInput.targetPriceRMB).basis);
       const commissionError = !rowCommission ? `未匹配佣金类目：${rowInput.primaryCategory || "空"} / ${rowInput.secondaryCategory || "空"}` : undefined;
-      const afterSalesError = getAfterSalesIssue(rowInput.afterSales);
-      if (priceError || row.backendPriceError || weightError || taxError || afterSalesError || !rowCommission) {
+      const afterSalesError = getAfterSalesIssue(rowInput.afterSales, rowInput.weight);
+      if (priceError || row.backendPriceError || row.customsDutyError || weightError || taxError || afterSalesError || !rowCommission) {
         return {
           rowIndex: index + 2,
           sku: row.sku,
@@ -1088,7 +1113,7 @@ export default function Home() {
           selectedChannel: null,
           result: null,
           status: "failed",
-          errorReason: [priceError, row.backendPriceError, weightError, taxError, afterSalesError, commissionError].filter(Boolean).join("；"),
+          errorReason: [priceError, row.backendPriceError, row.customsDutyError, weightError, taxError, afterSalesError, commissionError].filter(Boolean).join("；"),
           availableChannelCount: 0,
           unavailableChannelCount: 0,
           riskLevel: "高",
@@ -1099,7 +1124,7 @@ export default function Home() {
       const providerStr = (rowInput.designatedProviders || [])
         .filter((provider) => provider && provider !== "__favorites__")
         .join(",");
-      const rowChannels = getShippingChannels(
+      const matchedChannels = getShippingChannels(
         rowInput.length,
         rowInput.width,
         rowInput.height,
@@ -1113,6 +1138,13 @@ export default function Home() {
         rowInput.logisticsMode || "thirdParty",
         rowInput.listingFees?.backendPriceRMB,
       );
+      const favoritesOnly = rowInput.designatedProviders?.includes("__favorites__");
+      const rowChannels = {
+        available: matchedChannels.available.filter(({ id }) => !favoritesOnly || favoriteChannels.includes(id)),
+        unavailable: matchedChannels.unavailable
+          .filter(({ id }) => !favoritesOnly || favoriteChannels.includes(id))
+          .map((channel) => ({ ...channel, electronicFee: rowInput.logisticsFeeOverrides?.[channel.id] ?? channel.electronicFee })),
+      };
       const backendRub = cnyToRub(rowInput.listingFees?.backendPriceRMB ?? rawPrice ?? 0, rates.rubPerCny);
       const quoteShipping = (channel: ShippingChannel) =>
         calculateShippingCost(channel, rowInput.weight, rowInput.length, rowInput.width, rowInput.height, rowInput.weight)
@@ -1130,7 +1162,7 @@ export default function Home() {
           selectedChannel: null,
           result: null,
           status: "failed",
-          errorReason: summarizeInterceptionReasons(rowChannels.unavailable),
+          errorReason: favoritesOnly && rowChannels.unavailable.length === 0 ? "当前收藏夹没有符合筛选条件的渠道。" : summarizeInterceptionReasons(rowChannels.unavailable),
           availableChannelCount: 0,
           unavailableChannelCount: rowChannels.unavailable.length,
           riskLevel: "高",
@@ -1140,6 +1172,23 @@ export default function Home() {
       }
 
       const calculation = performFullCalculation(rowInput, rowCommission, selected);
+      if (calculation.afterSalesIssue) {
+        return {
+          rowIndex: index + 2,
+          sku: row.sku,
+          input: rowInput,
+          displayTargetPriceRMB: rawPrice,
+          selectedChannel: selected,
+          result: null,
+          status: "failed",
+          errorReason: calculation.afterSalesIssue,
+          availableChannelCount: rowChannels.available.length,
+          unavailableChannelCount: rowChannels.unavailable.length,
+          riskLevel: "高",
+          hasVolumetric: calculation.isVolumetric,
+        };
+      }
+      const metrics = getPlanningMetrics(calculation);
       const hasVolumetric = calculation.isVolumetric;
       return {
         rowIndex: index + 2,
@@ -1149,18 +1198,16 @@ export default function Home() {
         selectedChannel: selected,
         result: calculation,
         status: "success",
-        netProfit: calculation.afterSales?.netProfit ?? calculation.netProfit,
-        roi: calculation.afterSales && calculation.afterSales.expectedRevenue > calculation.afterSales.netProfit
-          ? calculation.afterSales.netProfit / (calculation.afterSales.expectedRevenue - calculation.afterSales.netProfit) * 100
-          : calculation.roi,
-        profitMargin: calculation.afterSales?.profitMargin ?? calculation.profitMargin,
+        netProfit: metrics.profit,
+        roi: metrics.roi,
+        profitMargin: metrics.margin,
         availableChannelCount: rowChannels.available.length,
         unavailableChannelCount: rowChannels.unavailable.length,
         riskLevel: getRiskLevel(calculation, rowChannels.available.length, hasVolumetric),
         hasVolumetric,
       };
     });
-  }, [customsReferenceRates, getCommissionByCategory, getShippingChannels]);
+  }, [customsReferenceRates, favoriteChannels, getCommissionByCategory, getShippingChannels]);
 
   // 保留导入时的商品和费用参数，汇率变化时重新计算该批数据。
   const batchResults = useMemo(() => batchSource
@@ -1249,7 +1296,7 @@ export default function Home() {
         item.status === "success" ? "成功" : "失败",
         item.input.primaryCategory,
         item.input.secondaryCategory,
-        item.displayTargetPriceRMB ?? item.input.targetPriceRMB,
+        item.displayTargetPriceRMB,
         item.netProfit?.toFixed(2),
         item.roi?.toFixed(1),
         item.profitMargin?.toFixed(1),
@@ -1259,13 +1306,13 @@ export default function Home() {
         item.selectedChannel ? `${item.selectedChannel.thirdParty}-${item.selectedChannel.name}` : "",
         item.errorReason || (item.suggestedPriceRMB ? `建议售价>=${Math.ceil(item.suggestedPriceRMB)}` : ""),
         item.result?.costs.importVat?.toFixed(2),
-        item.result?.importCustoms?.dutyRMB.toFixed(2),
+        item.result?.importCustoms?.assessedDutyRMB.toFixed(2),
         item.result?.costs.importDuty?.toFixed(2),
         item.result?.warnings.filter((warning) => warning.startsWith("进口税费待估")).join(" | "),
         item.result?.netProfit.toFixed(2),
         item.result?.afterSales?.expectedLoss.toFixed(2),
         item.input.listingFees?.backendPriceRMB,
-        [item.result?.afterSales ? "净利及利润率含售后" : "按正常签收", ...item.result?.warnings ?? []].join(" | "),
+        item.result ? [item.result.afterSales ? "净利、ROI及利润率含售后" : "按正常签收", ...item.result.warnings].join(" | ") : "",
       ])
     );
   }, [batchResults]);
@@ -1286,6 +1333,13 @@ export default function Home() {
     const settings = normalizePricingSettings(input.pricingSettings);
     const priceEUR = convertCurrency(input.targetPriceRMB, "CNY", "EUR", activeRates);
     const ozonPricing = calculateOzonPricing(input.targetPriceRMB, input.exchangeRate, settings);
+    const rateSource = exchangeRateMode === "manual" ? "手填" : exchangeQuote.quote
+      ? `${exchangeQuote.failed ? "自动刷新失败，沿用缓存" : "在线报价"} · ${new Date(exchangeQuote.quote.fetchedAt).toISOString()}`
+      : "在线报价待获取，沿用此前设置或默认值";
+    const describeStress = (scenario: typeof stressTest.at5PercentDrop) => {
+      const issue = profitEstimateIssue ?? scenario.afterSalesIssue ?? (scenario.pendingTax ? "进口税费待估" : null);
+      return [issue ? "" : scenario.profit.toFixed(2), issue ?? "1 CNY = N RUB"];
+    };
     const describeFactor = (base: string, multiplier: number) =>
       `${base} × ${formatPricingFactor(multiplier)}（等效 ${getPricingFactor("discount", multiplier).toFixed(2)} 折反推），向上取整到元`;
     downloadCsv(
@@ -1301,8 +1355,8 @@ export default function Home() {
         ["定价", "目标售价RMB", input.targetPriceRMB, ""],
         ["定价", "目标售价RUB", cnyToRub(input.targetPriceRMB, input.exchangeRate).toFixed(2), ""],
         ["定价", "目标售价EUR", priceEUR?.toFixed(2), "按当前汇率折算"],
-        ["汇率", "1 CNY 兑 RUB", activeRates.rubPerCny.toFixed(6), exchangeRateMode === "auto" ? "自动模式" : "手填"],
-        ["汇率", "1 EUR 兑 RUB", activeRates.rubPerEur?.toFixed(6), exchangeRateMode === "auto" ? "自动模式" : "手填"],
+        ["汇率", "1 CNY 兑 RUB", activeRates.rubPerCny.toFixed(6), rateSource],
+        ["汇率", "1 EUR 兑 RUB", activeRates.rubPerEur?.toFixed(6), rateSource],
         ["汇率", "海关参考 EUR/RUB", input.importVat?.customsRubPerEur ?? customsReferenceRates?.rubPerEur ?? activeRates.rubPerEur,
           input.importVat?.customsRubPerEur ? "手填海关汇率" : customsReferenceRates ? `俄罗斯央行 ${customsReferenceRates.effectiveDate}` : "按报价参考汇率估算"],
         ...(input.exchangeRateBuffer > 0 ? [
@@ -1320,13 +1374,15 @@ export default function Home() {
           ["定价", "划线价RUB", ozonPricing.strikePriceRUB, "按当前汇率折算"],
         ] : []),
         ["定价", "实际用于计费的后台最高价格", input.listingFees?.backendPriceRMB ?? input.targetPriceRMB, input.listingFees?.backendPriceRMB ? "据手填最高价格" : "按目标售价估算"],
-        ["结果", "正常签收净利润", result.netProfit.toFixed(2), [!selectedChannel ? "未计跨境运费" : "", taxPending ? "未计进口税费" : ""].filter(Boolean).join("；")],
-        ["结果", "ROI", result.roi.toFixed(1), "%"],
-        ["结果", "利润率", result.profitMargin.toFixed(1), "%"],
+        ["结果", "测算状态", profitEstimateIssue ? "部分成本待估" : "已完成当前情景测算", profitEstimateIssue ?? ""],
+        ["结果", "正常签收净利润", signedEstimateIssue ? "" : result.netProfit.toFixed(2), signedEstimateIssue ?? ""],
+        ["结果", "正常签收ROI", signedEstimateIssue ? "" : result.roi.toFixed(1), signedEstimateIssue ?? "%"],
+        ["结果", "正常签收利润率", signedEstimateIssue ? "" : result.profitMargin.toFixed(1), signedEstimateIssue ?? "%"],
         ...(result.afterSales ? [
-          ["售后测算", "每笔下单预计净利", result.afterSales.netProfit.toFixed(2), "已计入售后发生概率"],
+          ["售后测算", "每笔下单预计净利", profitEstimateIssue ? "" : result.afterSales.netProfit.toFixed(2), profitEstimateIssue ?? "已计入售后发生概率"],
           ["售后测算", "每笔下单预计成交回款", result.afterSales.expectedRevenue.toFixed(2), "售价按正常签收占比加权"],
-          ["售后测算", "售后调整后利润率", result.afterSales.profitMargin.toFixed(2), "%，定价参考"],
+          ["售后测算", "售后调整后利润率", profitEstimateIssue ? "" : result.afterSales.profitMargin.toFixed(2), profitEstimateIssue ?? "%，定价参考"],
+          ["售后测算", "售后调整后ROI", profitEstimateIssue ? "" : planningRoi.toFixed(1), profitEstimateIssue ?? "%"],
           ...result.afterSales.caseLosses.map((entry) =>
             ["售后测算", `${entry.label}每笔预计损失`, entry.lossPerOrder.toFixed(2), `${entry.rate.toFixed(2)}% × 单次损失，分摊 ¥${entry.expectedLoss.toFixed(2)}`]),
           ...result.afterSales.overallScenarios.map((entry) =>
@@ -1346,7 +1402,7 @@ export default function Home() {
             [`WHD · ${resale.label}`, "未售出仓储及销毁", (resale.unsoldStorageRUB + resale.disposalRUB).toFixed(2), "RUB，未售出时适用"],
             [`WHD · ${resale.label}`, "每件预计净回收", resale.netRecoveryRUB.toFixed(2), `RUB，折合 ¥${resale.netRecoveryRMB.toFixed(2)}`],
           ]),
-        ] : []),
+        ] : result.afterSalesIssue ? [["售后测算", "售后调整待估", "", result.afterSalesIssue]] : []),
         ...(result.settlement ? [
           ["回款", "平台结算扣费", result.settlement.platformDeductions.toFixed(2), "佣金、线上物流、退单运费摊销、广告、支付及代扣进口税费"],
           ["回款", "平台结算回款（提现前）", result.settlement.platformPayout.toFixed(2), "订单收入扣除平台结算扣费"],
@@ -1359,9 +1415,10 @@ export default function Home() {
         ["成本", "FBP 仓库费用", result.costs.fbpWarehouse?.toFixed(2), "每件"],
         ["成本", "进口增值税", taxPending ? "" : importVat.amount.toFixed(2), importVatNote],
         ["成本", "卖家承担的进口关税", taxPending ? "" : importVat.sellerDutyRMB.toFixed(2), "计入卖家总成本"],
-        ["税务", "应付进口关税", taxPending ? "" : importVat.dutyRMB.toFixed(2), input.importVat?.dutyPayer === "seller" ? "卖家承担" : "买家承担"],
+        ["税务", "应付进口关税", taxPending ? "" : importVat.assessedDutyRMB.toFixed(2),
+          !resolveCustomsDutyEnabled(input.importVat) ? "关税不计入成本，适用时仍进入 VAT 税基" : input.importVat?.dutyPayer === "seller" ? "卖家承担" : "买家承担"],
         ["税务", "估算申报货值EUR", importVat.goodsValueEUR?.toFixed(2), ""],
-        ["税务", "进口税制情景", importVat.basis === "off" ? "未启用" : importVat.regime === "legacy" ? "旧规个人邮包" : "2027新规试算", `假设切换日 ${importVat.effectiveOn}`],
+        ["税务", "进口税制情景", !input.importVat?.enabled && !resolveCustomsDutyEnabled(input.importVat) ? "未启用" : importVat.regime === "legacy" ? "旧规个人邮包" : "2027新规试算", `假设切换日 ${importVat.effectiveOn}`],
         ["成本", "支付手续费", result.costs.paymentFee.toFixed(2), `${input.paymentFee || 0}%`],
         ["成本", "星星计划", (result.costs.starPlanFee || 0).toFixed(2), input.starPlanEnabled ? `${input.starPlanRate || 1.5}%` : "关闭"],
         ["成本", "Ozon Premium", (result.costs.ozonPremiumFee || 0).toFixed(2), input.ozonPremiumEnabled ? `${input.ozonPremiumRate || 2.5}%` : "关闭"],
@@ -1371,15 +1428,15 @@ export default function Home() {
         ["物流", "计费重", formatWeightWithKg(result.chargeableWeight), "计算单位仍为 g"],
         ["风险", "警告", result.warnings.join(" | "), ""],
         ["建议", "首要建议", firstSuggestion, ""],
-        ["汇率", "5%回款恶化利润", stressTest.at5PercentDrop.toFixed(2), "1 CNY = N RUB"],
-        ["汇率", "10%回款恶化利润", stressTest.at10PercentDrop.toFixed(2), "1 CNY = N RUB"],
+        ["汇率", "5%回款恶化利润", ...describeStress(stressTest.at5PercentDrop)],
+        ["汇率", "10%回款恶化利润", ...describeStress(stressTest.at10PercentDrop)],
         ...(activeTax ? [
           ["税务", "增值税估算", activeTax.vatPayable.toFixed(2), ""],
           ["税务", "企业所得税", activeTax.corporateTax.toFixed(2), ""],
         ] : []),
       ]
     );
-  }, [activeRates, effectiveInput, effectiveRubPerCny, effectiveTargetPriceRMB, exchangeRateMode, input, result, selectedChannel, stressTest]);
+  }, [activeRates, customsReferenceRates, effectiveInput, effectiveRubPerCny, effectiveTargetPriceRMB, exchangeQuote.failed, exchangeQuote.quote, exchangeRateMode, input, planningRoi, profitEstimateIssue, result, selectedChannel, signedEstimateIssue, stressTest]);
 
   const handleCopyOzonPrice = useCallback(async (label: string, value: string) => {
     try {
@@ -1493,6 +1550,8 @@ export default function Home() {
     ? { label: "数据缺失", className: "bg-slate-100 text-slate-700 border-slate-300" }
     : shippingChannels.available.length === 0
       ? { label: "不可发", className: "bg-red-100 text-red-700 border-red-300" }
+      : profitEstimateIssue
+        ? { label: "部分成本待估", className: "bg-amber-100 text-amber-700 border-amber-300" }
       : planningProfit < 0 || result.adRiskControl?.isOverBudget
         ? { label: "高风险", className: "bg-red-100 text-red-700 border-red-300" }
         : result.warnings.length > 0 || result.isVolumetric
@@ -1738,7 +1797,7 @@ export default function Home() {
       });
     }
 
-    if (planningProfit < 0) {
+    if (!profitEstimateIssue && planningProfit < 0) {
       alerts.push({
         id: "negative-profit",
         severity: "danger",
@@ -1808,7 +1867,7 @@ export default function Home() {
       alerts.push({ id: "ad-over-budget", severity: "warning", label: "广告超支", plainText: "广告超支" });
     }
 
-    if (input.profitWarningThreshold !== null && input.profitWarningThreshold !== undefined && isProfitMarginBelowThreshold(planningMargin, input.profitWarningThreshold)) {
+    if (!profitEstimateIssue && input.profitWarningThreshold !== null && input.profitWarningThreshold !== undefined && isProfitMarginBelowThreshold(planningMargin, input.profitWarningThreshold)) {
       alerts.push({
         id: "profit-threshold",
         severity: "danger",
@@ -1867,6 +1926,7 @@ export default function Home() {
     openPricingRecommendations,
     result.adRiskControl?.isOverBudget,
     planningProfit,
+    profitEstimateIssue,
     result.importCustoms,
     planningMargin,
     result.suggestions,
@@ -1912,30 +1972,6 @@ export default function Home() {
     });
   }, []);
 
-  // 🔹 推荐物流排序：按费用/时效/评分排序
-  const sortedAvailableChannels = useMemo(() => {
-    const channels = [...shippingChannels.available];
-    switch (sortMode) {
-      case 'cost':
-        // 按运费从低到高排序
-        channels.sort((a, b) => {
-          const costA = channelCosts.get(a.id) ?? Infinity;
-          const costB = channelCosts.get(b.id) ?? Infinity;
-          return costA - costB;
-        });
-        break;
-      case 'time':
-        // 按时效从快到慢排序（deliveryTime 越小越快）
-        channels.sort((a, b) => a.deliveryTime - b.deliveryTime);
-        break;
-      case 'rating':
-        // 按评分从高到低排序
-        channels.sort((a, b) => (b.ozonRating || 0) - (a.ozonRating || 0));
-        break;
-    }
-    return channels;
-  }, [shippingChannels.available, sortMode, channelCosts]);
-
   // 🔹 不可用渠道排序：统一按名称排序
   const sortedUnavailableChannels = useMemo(() => {
     return [...shippingChannels.unavailable].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
@@ -1975,7 +2011,7 @@ export default function Home() {
     (item) => item.severity === "danger" || item.severity === "warning"
   ).length;
   const hasBlockingCondition =
-    planningProfit < 0 || (shippingChannels.available.length === 0 && shippingData.length > 0);
+    (!profitEstimateIssue && planningProfit < 0) || (shippingChannels.available.length === 0 && shippingData.length > 0);
   const hasImportedOgl =
     shippingData.some((channel) => getLogisticsMode(channel) === "OGL" && channel.rateImportFileName) ||
     Boolean(importedDataMeta.shipping?.summary?.shippingModes?.includes("OGL"));
@@ -2181,9 +2217,9 @@ export default function Home() {
                 <div className="mt-1 text-lg font-extrabold text-foreground tabular-nums">{shippingChannels.unavailable.length}</div>
               </div>
               <div className="rounded-xl border border-border bg-secondary/50 p-2.5">
-                <div className="text-[11px] text-muted-foreground">{result.afterSales ? "每笔下单预计净利" : "正常签收净利"}</div>
-                <div className={`mt-1 text-lg font-extrabold tabular-nums ${getFinanceTextClass(planningProfit)}`}>
-                  ¥{planningProfit.toFixed(2)}
+                <div className="text-[11px] text-muted-foreground" title={profitEstimateIssue ?? undefined}>{profitEstimateIssue ? "净利（部分成本待估）" : result.afterSales ? "每笔下单预计净利" : "正常签收净利"}</div>
+                <div className={`mt-1 text-lg font-extrabold tabular-nums ${getFinanceTextClass(profitEstimateIssue ? undefined : planningProfit)}`}>
+                  {profitEstimateIssue ? "待估" : `¥${planningProfit.toFixed(2)}`}
                 </div>
               </div>
               <div className="rounded-xl border border-border bg-secondary/50 p-2.5">
@@ -2251,7 +2287,7 @@ export default function Home() {
             )}
 
             <div className="mt-3 rounded-xl border border-primary/20 bg-accent p-2.5 text-primary">
-              {planningProfit < 0
+              {!profitEstimateIssue && planningProfit < 0
                 ? "首要动作：先提高售价或降低采购/物流成本，恢复单件正利润。"
                 : selectedBillingInfo?.isVolumetric
                   ? "首要动作：当前触发计抛，优先优化包装尺寸。"
@@ -2272,7 +2308,7 @@ export default function Home() {
                   onInputChange={handleInputChange}
                   rivalPrice={input.rivalPrice}
                   rivalCurrency={input.rivalCurrency}
-                  currentProfitMargin={planningMargin}
+                  currentProfitMargin={profitEstimateIssue ? undefined : planningMargin}
                   pricingTargetMargin={targetMargin}
                   onPricingTargetChange={updateTargetMargin}
                   onApplyTwentyPercent={applyTwentyPercentTarget}
@@ -2335,9 +2371,9 @@ export default function Home() {
               >
                 <div className="flex flex-wrap items-center gap-2">
                   {([
-                    { label: result.afterSales ? "预计净利" : "签收净利", value: `¥${planningProfit.toFixed(1)}`, className: getFinanceTextClass(planningProfit) },
-                    { label: "ROI", value: `${planningRoi.toFixed(1)}%`, className: getFinanceTextClass(planningRoi) },
-                    { label: "利润率", value: `${planningMargin.toFixed(1)}%`, className: getFinanceTextClass(planningMargin) },
+                    { label: result.afterSales ? "预计净利" : "签收净利", value: profitEstimateIssue ? "待估" : `¥${planningProfit.toFixed(1)}`, className: getFinanceTextClass(profitEstimateIssue ? undefined : planningProfit) },
+                    { label: "ROI", value: profitEstimateIssue ? "—" : `${planningRoi.toFixed(1)}%`, className: getFinanceTextClass(profitEstimateIssue ? undefined : planningRoi) },
+                    { label: "利润率", value: profitEstimateIssue ? "—" : `${planningMargin.toFixed(1)}%`, className: getFinanceTextClass(profitEstimateIssue ? undefined : planningMargin) },
                   ] as const).map((item) => (
                     <div
                       key={item.label}
@@ -2352,7 +2388,7 @@ export default function Home() {
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                   <div className="flex items-center gap-1">
                     <span className="text-muted-foreground">签收总成本</span>
-                    <span className="font-bold text-foreground tabular-nums">¥{result.costs.total.toFixed(1)}</span>
+                    <span className="font-bold text-foreground tabular-nums" title={signedEstimateIssue ?? undefined}>{signedEstimateIssue ? "待估" : `¥${result.costs.total.toFixed(1)}`}</span>
                   </div>
                   <div className="flex items-center gap-1">
                     <span className="text-muted-foreground">佣金</span>
@@ -2484,6 +2520,8 @@ export default function Home() {
                 onSelectChannel={handleSelectChannel}
                 profitCurve={profitCurve}
                 multiItemProfit={multiItemProfit}
+                profitEstimateIssue={profitEstimateIssue}
+                signedEstimateIssue={signedEstimateIssue}
                 sixTierPricing={displaySixTierPricing}
                 pricingRecommendations={pricingRecommendations}
                 pricingRecommendationIssue={recommendationIssue}

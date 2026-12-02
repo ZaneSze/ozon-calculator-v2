@@ -1,4 +1,5 @@
 import { calculateWhdResale, getWhdResaleIssue, type WhdResaleSettings } from "./whd-resale";
+import { compareCurrencyAmount } from "./currency";
 
 export type AfterSalesHandling = "estimate" | "destroy" | "local-resale" | "manual";
 
@@ -37,6 +38,7 @@ interface PriceLine { rate: number; fixed: number }
 interface LossInputs {
   rubPerCny: number;
   itemWeightGrams?: number;
+  orderItemCount?: number; // 手填售后净损失、额外费用和净回收按原订单填写
   productAndPacking: number;
   shipping: number;
   advertising: PriceLine;
@@ -61,6 +63,7 @@ export function isItemizedWhd(value?: AfterSalesCase) {
 }
 
 type CaseId = "overall" | "cancelled" | "refused" | "returned";
+export const WHD_MIN_PRICE_RUB = 500;
 
 function cases(settings: AfterSalesSettings): { id: CaseId; label: string; value?: AfterSalesCase }[] {
   return settings.mode === "overall"
@@ -69,8 +72,22 @@ function cases(settings: AfterSalesSettings): { id: CaseId; label: string; value
       { id: "refused", label: "拒收／未取", value: settings.refused }, { id: "returned", label: "签收后退货", value: settings.returned }];
 }
 
-function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase): string | null {
+export function requiresWhdWarehouse(settings?: AfterSalesSettings) {
+  return Boolean(settings && cases(settings).some(({ id, value }) =>
+    id !== "cancelled" && value?.handling === "local-resale" && numberOrZero(value.rate) > 0));
+}
+
+export function getWhdPriceIssue(settings: AfterSalesSettings | undefined, backendPriceRUB: number): string | null {
+  if (!requiresWhdWarehouse(settings)) return null;
+  if (!Number.isFinite(backendPriceRUB) || compareCurrencyAmount(backendPriceRUB, WHD_MIN_PRICE_RUB) <= 0) {
+    return `WHD 要求每件商品的后台价格按下单汇率折算后高于 ₽${WHD_MIN_PRICE_RUB}。请调整后台价或选择其他售后方式。`;
+  }
+  return null;
+}
+
+function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase, itemWeightGrams?: number): string | null {
   if (!value?.handling) return `请选择${label}的测算方式。`;
+  if (!["estimate", "destroy", "local-resale", "manual"].includes(value.handling)) return `${label}的测算方式无效。`;
   if (id === "cancelled" && value.handling !== "estimate" && value.handling !== "manual") return "发货前取消应估算已发生费用或手填净损失。";
   if (value.handling === "manual") {
     return isAmount(value.manualLossRMB) ? null : `请填写${label}每单净损失，无损失时填 0。`;
@@ -79,7 +96,7 @@ function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase): string
   if (id !== "cancelled" && value.importVatRefundPercent !== undefined
     && (!isAmount(value.importVatRefundPercent) || value.importVatRefundPercent > 100)) return `${label}的进口 VAT 冲回比例须介于 0% 和 100%。`;
   if (isItemizedWhd(value)) {
-    const issue = getWhdResaleIssue(value.whd);
+    const issue = getWhdResaleIssue(value.whd, itemWeightGrams);
     if (issue) return `${label}的 WHD 二次销售：${issue}。`;
   } else if (value.handling === "local-resale" && !Number.isFinite(value.recoveryRMB)) {
     return `请填写${label}的 WHD 净回收额，无回收时填 0。`;
@@ -87,16 +104,17 @@ function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase): string
   return null;
 }
 
-export function getAfterSalesIssue(settings?: AfterSalesSettings): string | null {
+export function getAfterSalesIssue(settings?: AfterSalesSettings, itemWeightGrams?: number): string | null {
   if (!settings) return null;
+  if (settings.mode !== "overall" && settings.mode !== "detailed") return "售后测算模式无效。";
   const selected = cases(settings);
   if (selected.some(({ value }) => value?.rate !== undefined && !isAmount(value.rate))
-    || selected.reduce((sum, { value }) => sum + numberOrZero(value?.rate), 0) >= 100) {
+    || compareCurrencyAmount(selected.reduce((sum, { value }) => sum + numberOrZero(value?.rate), 0), 100) >= 0) {
     return "售后比例合计须小于 100%，才有可用于定价的签收订单。";
   }
   for (const { id, label, value } of selected) {
     if (!value || !numberOrZero(value.rate)) continue;
-    const issue = getCaseIssue(id, label, value);
+    const issue = getCaseIssue(id, label, value, itemWeightGrams);
     if (issue) return issue;
   }
   return null;
@@ -104,35 +122,38 @@ export function getAfterSalesIssue(settings?: AfterSalesSettings): string | null
 
 /** 损失金额随候选售价变化。正算与反推共用同一个分段线性模型。 */
 export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInputs) {
-  let successShare = 1;
+  let afterSalesRate = 0;
+  const orderItemCount = Math.max(1, Math.floor(numberOrZero(costs.orderItemCount)));
   const loss: PriceLine = { rate: 0, fixed: 0 };
   const whdResales: (NonNullable<ReturnType<typeof calculateWhdResale>> & { label: string })[] = [];
   const caseLines: { id: CaseId; label: string; share: number; line: PriceLine }[] = [];
   for (const { id, label, value } of cases(settings)) {
-    const share = numberOrZero(value?.rate) / 100;
-    if (!value?.handling || (share === 0 && (id !== "overall" || getCaseIssue(id, label, value)))) continue;
-    successShare -= share;
+    const rate = numberOrZero(value?.rate);
+    const share = rate / 100;
+    if (!value?.handling || (rate === 0 && (id !== "overall" || getCaseIssue(id, label, value, costs.itemWeightGrams)))) continue;
+    afterSalesRate += rate;
+    const localCost = numberOrZero(value.localCostRMB) / orderItemCount;
     let line: PriceLine;
     if (value.handling === "manual") {
       const advertising = value.manualCostIncludesCpc === false ? costs.advertising : ZERO_LINE;
-      line = { rate: advertising.rate, fixed: numberOrZero(value.manualLossRMB) + advertising.fixed };
+      line = { rate: advertising.rate, fixed: numberOrZero(value.manualLossRMB) / orderItemCount + advertising.fixed };
     } else if (id === "cancelled") {
       // 可继续销售的库存保留货值。这里只计已支出的广告费及手填的不可回收费用。
-      line = { rate: costs.advertising.rate, fixed: costs.advertising.fixed + numberOrZero(value.localCostRMB) };
+      line = { rate: costs.advertising.rate, fixed: costs.advertising.fixed + localCost };
     } else {
       const itemizedWhd = isItemizedWhd(value);
       const whd = itemizedWhd ? calculateWhdResale(value.whd, costs.rubPerCny, costs.itemWeightGrams) : undefined;
       if (whd && share > 0) whdResales.push({ label, ...whd });
       const recovery = itemizedWhd
         ? whd?.netRecoveryRMB ?? 0
-        : value.handling === "local-resale" && Number.isFinite(value.recoveryRMB) ? value.recoveryRMB! : 0;
+        : value.handling === "local-resale" && Number.isFinite(value.recoveryRMB) ? value.recoveryRMB! / orderItemCount : 0;
       const shipping = !itemizedWhd && value.retainShipping === false ? 0 : costs.shipping;
       const service = value.retainServiceFee === false ? ZERO_LINE : costs.logisticsService;
       const vat = costs.importVat ?? ZERO_LINE;
       const refundShare = Math.min(100, numberOrZero(value.importVatRefundPercent)) / 100;
       line = {
         rate: costs.advertising.rate + costs.importTax.rate + service.rate - vat.rate * refundShare,
-        fixed: costs.productAndPacking + numberOrZero(value.localCostRMB) - recovery + shipping
+        fixed: costs.productAndPacking + localCost - recovery + shipping
           + costs.advertising.fixed + costs.importTax.fixed + service.fixed - vat.fixed * refundShare,
       };
     }
@@ -140,6 +161,8 @@ export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInpu
     loss.fixed += share * line.fixed;
     caseLines.push({ id, label, share, line });
   }
+  // 先合计百分点，再求补集，避免多个小数比例依次相减留下虚假成交额。
+  const successShare = compareCurrencyAmount(afterSalesRate, 100) < 0 ? (100 - afterSalesRate) / 100 : 0;
   return { successShare, loss, whdResales, caseLines };
 }
 

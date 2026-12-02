@@ -3,8 +3,9 @@
 import { Battery, CheckCircle2, Droplets, Ruler, Scale, Star, Timer } from "lucide-react";
 import { ShippingChannel, CalculationInput } from "@/lib/types";
 import { CalculationTrace } from "./mapping-debug-panel";
-import { calculateOglServiceFee, getLogisticsMode } from "@/lib/ogl";
 import { getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny } from "@/lib/currency";
+import { calculateListingElectronicFee, getListingElectronicFeeMode, getListingPriceContext, usesBackendShippingValue } from "@/lib/listing-fees";
+import { getShippingEdgeChecks, getShippingValueRange } from "@/lib/shipping-eligibility";
 import { WeightWithKg } from "@/components/weight-with-kg";
 
 interface LogisticsCardProps {
@@ -45,7 +46,7 @@ const hasRealLimitValue = (v: number | undefined | null): v is number => {
 
 const fPrice = (v: number | undefined | null, currency: "RMB" | "RUB"): string => {
   if (!hasRealLimitValue(v)) return "";
-  return currency === "RMB" ? v.toFixed(2) : Math.round(v).toLocaleString();
+  return currency === "RMB" ? v.toFixed(2) : v.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
 };
 
 export function LogisticsCard({ channel, cost, billing, isSelected, onClick, input }: LogisticsCardProps) {
@@ -63,33 +64,36 @@ export function LogisticsCard({ channel, cost, billing, isSelected, onClick, inp
   const varFeePerGram = channel.varFeePerGram;
   
   // 从 billing 获取计费数据
-  const isOgl = getLogisticsMode(channel) === "OGL";
-  const serviceFee = calculateOglServiceFee(channel, getRiskAdjustedRevenueRMB(input.targetPriceRMB, input.exchangeRateBuffer), getRiskAdjustedRubPerCny(input.exchangeRate, input.exchangeRateBuffer));
+  const settlementRate = getRiskAdjustedRubPerCny(input.exchangeRate, input.exchangeRateBuffer);
+  const pricing = getListingPriceContext(getRiskAdjustedRevenueRMB(input.targetPriceRMB, input.exchangeRateBuffer),
+    settlementRate, input.listingFees, input.exchangeRate);
+  const serviceFee = calculateListingElectronicFee(channel, pricing.backendPriceRUB, settlementRate);
+  const feeMode = getListingElectronicFeeMode(channel);
+  const showElectronicFee = feeMode === "official" || typeof feeMode === "object";
   const freightData = {
     total: cost + serviceFee,
-    original: cost * 1.1, // 模拟原价
     billingWeight: billing?.billingWeight || 0,
     formula: billing 
       ? (
         <span className="inline-flex flex-wrap items-center gap-1">
           <span>¥{channel.fixFee.toFixed(2)} + (</span>
           <WeightWithKg weightG={billing.billingWeight} />
-          <span>× ¥{varFeePerGram.toFixed(4)}/g){isOgl ? ` + 电子服务费 ¥${serviceFee.toFixed(2)}` : ""}</span>
+          <span>× ¥{varFeePerGram.toFixed(4)}/g){showElectronicFee ? ` + 电子服务费 ¥${serviceFee.toFixed(2)}` : ""}</span>
         </span>
       )
       : '计算中...'
   };
 
   // 从 channel 提取 limits 数据（兼容新旧数据结构）
-  const valueLimitCurrency = input.valueLimitCurrency || "RMB";
+  const { currency: valueLimitCurrency, min: minPrice, max: maxPrice } = getShippingValueRange(channel, input.valueLimitCurrency || "RMB");
+  const longestEdge = getShippingEdgeChecks(input.length, input.width, input.height, channel)[0]?.limit;
   const limits = {
     minWt: channel.minWeight || 0,
     maxWt: channel.maxWeight || Infinity,
-    maxSide: channel.maxLength || Infinity, // 近似最长边
+    maxSide: longestEdge ?? Infinity,
     maxSum: channel.maxSumDimension || Infinity,
-    minPrice: valueLimitCurrency === "RMB" ? channel.minValue : channel.minValueRUB,
-    maxPrice: valueLimitCurrency === "RMB" ? channel.maxValue : channel.maxValueRUB,
-    maxVolWt: billing?.divisor ?? 12000,
+    minPrice,
+    maxPrice,
     allowBattery: channel.batteryAllowed !== false,
     allowLiquid: channel.liquidAllowed !== false,
   };
@@ -173,15 +177,16 @@ export function LogisticsCard({ channel, cost, billing, isSelected, onClick, inp
           {/* 原价仅在计抛时显示 */}
           {showVolumetricLabel && (
             <div className="text-[10px] text-muted-foreground line-through">
-              实重价: ¥ {((billing?.actualWeight || 0) * channel.varFeePerGram + channel.fixFee).toFixed(2)}
+              按实重合计 ¥{((billing?.actualWeight || 0) * channel.varFeePerGram + channel.fixFee + serviceFee).toFixed(2)}
             </div>
           )}
         </div>
       </div>
 
-      {isOgl && <div className="mb-2 rounded-md bg-secondary px-2 py-1 text-xs text-muted-foreground">
+      {showElectronicFee && <div className="mb-2 rounded-md bg-secondary px-2 py-1 text-xs text-muted-foreground">
         运输费 ¥{cost.toFixed(2)} + 电子服务费 ¥{serviceFee.toFixed(2)}
       </div>}
+      {feeMode === "included" && <div className="mb-2 text-xs text-muted-foreground">运输报价已含电子服务费</div>}
       {/* 3. 特货属性横条 - 醒目对比 */}
       <div className="mb-1.5 grid grid-cols-2 gap-1 pl-1">
         <div className={`flex items-center justify-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold ${
@@ -278,7 +283,7 @@ export function LogisticsCard({ channel, cost, billing, isSelected, onClick, inp
               length: input.length,
               width: input.width,
               height: input.height,
-              priceRUB: input.targetPriceRMB * input.exchangeRate,
+              priceRUB: usesBackendShippingValue(channel) ? pricing.backendPriceRUB : pricing.salePriceRUB,
             }}
             interceptionReasons={[]}
             isAvailable={true}

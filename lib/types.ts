@@ -236,6 +236,7 @@ export interface CalculationResult {
   recommendedShipping: ShippingChannel | null;
   importCustoms?: ImportCustomsBreakdown;
   afterSales?: AfterSalesEstimate;
+  afterSalesIssue?: string | null;
   shippingAlternatives: ShippingChannel[];
   
   // 警告和提示

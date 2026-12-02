@@ -2,8 +2,8 @@
 
 import { AlertCircle, CheckCircle2, PanelRightOpen, Star, Timer, Truck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { calculateOglServiceFee, getLogisticsMode } from "@/lib/ogl";
 import { getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny } from "@/lib/currency";
+import { calculateListingElectronicFee, getListingPriceContext } from "@/lib/listing-fees";
 import type { CalculationInput, ShippingChannel, UnavailableShippingChannel } from "@/lib/types";
 
 interface LogisticsQuickStripProps {
@@ -33,14 +33,13 @@ export function LogisticsQuickStrip({
 }: LogisticsQuickStripProps) {
   const riskRevenueRMB = getRiskAdjustedRevenueRMB(input.targetPriceRMB, input.exchangeRateBuffer);
   const riskRubPerCny = getRiskAdjustedRubPerCny(input.exchangeRate, input.exchangeRateBuffer);
+  const pricing = getListingPriceContext(riskRevenueRMB, riskRubPerCny, input.listingFees, input.exchangeRate);
 
   const serviceFeeById = new Map<string, number>();
   const totalFeeById = new Map<string, number>();
   for (const ch of availableChannels) {
     const cost = channelCosts.get(ch.id) ?? Infinity;
-    const serviceFee = getLogisticsMode(ch) === "OGL"
-      ? calculateOglServiceFee(ch, riskRevenueRMB, riskRubPerCny)
-      : 0;
+    const serviceFee = calculateListingElectronicFee(ch, pricing.backendPriceRUB, riskRubPerCny);
     serviceFeeById.set(ch.id, serviceFee);
     totalFeeById.set(ch.id, Number.isFinite(cost) ? cost + serviceFee : Infinity);
   }
@@ -62,7 +61,8 @@ export function LogisticsQuickStrip({
       )[0]?.id
     : undefined;
   const fastestId = availableChannels.length > 1
-    ? [...availableChannels].sort((a, b) => a.deliveryTime - b.deliveryTime)[0]?.id
+    ? availableChannels.filter((channel) => Number.isFinite(channel.deliveryTime) && channel.deliveryTime > 0)
+      .sort((a, b) => a.deliveryTime - b.deliveryTime)[0]?.id
     : undefined;
 
   return (
@@ -112,11 +112,8 @@ export function LogisticsQuickStrip({
         <div className="grid gap-2 md:grid-cols-3">
           {quickList.map((channel) => {
             const isSelected = selectedChannel?.id === channel.id;
-            const cost = channelCosts.get(channel.id) ?? 0;
             const serviceFee = serviceFeeById.get(channel.id) ?? 0;
-            const totalFee = Number.isFinite(totalFeeById.get(channel.id) ?? Infinity)
-              ? (totalFeeById.get(channel.id) as number)
-              : cost + serviceFee;
+            const totalFee = totalFeeById.get(channel.id) ?? Infinity;
             const billing = channelBillingInfo.get(channel.id);
             const tag = isSelected
               ? "✓ 当前计算"
@@ -156,7 +153,7 @@ export function LogisticsQuickStrip({
                     {isSelected && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
                     {tag}
                   </span>
-                  <span className="text-base font-extrabold text-primary tabular-nums">¥{totalFee.toFixed(2)}</span>
+                  <span className="text-base font-extrabold text-primary tabular-nums">{Number.isFinite(totalFee) ? `¥${totalFee.toFixed(2)}` : "费用待估"}</span>
                 </div>
 
                 <div className="min-w-0">
@@ -164,7 +161,9 @@ export function LogisticsQuickStrip({
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
                     <span className="inline-flex items-center gap-0.5">
                       <Timer className="h-3 w-3" aria-hidden="true" />
-                      {channel.deliveryTimeMin > 0 ? `${channel.deliveryTimeMin}-${channel.deliveryTimeMax}天` : `${channel.deliveryTime}天`}
+                      {channel.deliveryTimeMin > 0 && channel.deliveryTimeMax >= channel.deliveryTimeMin
+                        ? `${channel.deliveryTimeMin}-${channel.deliveryTimeMax}天`
+                        : channel.deliveryTime > 0 ? `${channel.deliveryTime}天` : "时效待估"}
                     </span>
                     {channel.ozonRating > 0 && (
                       <span className="inline-flex items-center gap-0.5">

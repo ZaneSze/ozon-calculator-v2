@@ -234,7 +234,7 @@ export function AfterSalesOptions({ input, onChange }: {
     },
   };
   const settings = input.afterSales ?? legacy;
-  const issue = getAfterSalesIssue(input.afterSales);
+  const issue = getAfterSalesIssue(input.afterSales, input.weight);
   const rubPerCny = getRiskAdjustedRubPerCny(input.exchangeRate, input.exchangeRateBuffer);
   const update = (key: "overall" | "cancelled" | "refused" | "returned", value: AfterSalesCase) => onChange({ ...settings, [key]: value });
   const scenarios = getAfterSalesScenarioRates(settings);

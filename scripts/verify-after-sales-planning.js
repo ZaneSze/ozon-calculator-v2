@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { loadTsModule } = require("./ts-module-loader");
 
-const { DEFAULT_AFTER_SALES, afterSalesLossLine, estimateAfterSales, getAfterSalesIssue } = loadTsModule("lib/after-sales.ts");
+const { DEFAULT_AFTER_SALES, afterSalesLossLine, estimateAfterSales, getAfterSalesIssue, getWhdPriceIssue, requiresWhdWarehouse } = loadTsModule("lib/after-sales.ts");
 const { calculateWhdResale, estimateWhdDisposalRUB, getWhdResaleIssue } = loadTsModule("lib/whd-resale.ts");
 
 function near(actual, expected, label) {
@@ -42,13 +42,28 @@ near(fine.netProfit, 25 * .78 - (.05 * 6 + .1 * 80.5 + .07 * 42), "三类预估�
 assert.equal(estimateAfterSales({ ...detailed, returned: { ...detailed.returned, manualCostIncludesCpc: undefined } },
   costs, 120, 25).caseLosses[2].lossPerOrder, 40, "旧手填配置继续视为已含 CPC");
 assert.match(getAfterSalesIssue({ ...detailed, cancelled: { rate: 85 } }), /小于 100/);
+const hundredPercent = { mode: "detailed",
+  cancelled: { rate: 39.23, handling: "estimate" },
+  refused: { rate: 24.97, handling: "destroy" },
+  returned: { rate: 35.80, handling: "destroy" },
+};
+assert.ok(39.23 + 24.97 + 35.80 < 100, "这个算例须能复现浮点误差");
+assert.match(getAfterSalesIssue(hundredPercent), /小于 100/, "数学上合计 100% 时始终阻止定价");
+assert.equal(afterSalesLossLine(hundredPercent, costs).successShare, 0, "浮点尾差不能产生签收收入");
+const justBelowHundred = { ...hundredPercent, returned: { ...hundredPercent.returned, rate: 35.79 } };
+assert.equal(getAfterSalesIssue(justBelowHundred), null, "99.99% 仍为有效输入");
+near(estimateAfterSales(justBelowHundred, costs, 120, 25).expectedRevenue, .012, "剩余 0.01% 真正的签收收入正常保留");
 
 const whd = {
   salePriceRUB: 1220, commissionRUB: 150, reverseLogisticsRUB: 70, resaleLogisticsRUB: 80,
   pickup: "ozon", storageRUB: 15, unsoldStorageRUB: 5, disposalRUB: 25,
 };
-assert.equal(getWhdResaleIssue({ resaleRate: 0, reverseLogisticsRUB: 70 }), null, "0% 情景只要求已发生的逆向费");
-assert.match(getWhdResaleIssue({ resaleRate: 40, reverseLogisticsRUB: 70 }), /二次成交价/);
+const noResale = { resaleRate: 0, reverseLogisticsRUB: 70 };
+assert.match(getWhdResaleIssue(noResale), /实重或未售出销毁费/, "无重量和销毁费时禁止以零替代");
+assert.equal(calculateWhdResale(noResale, 10), undefined);
+assert.equal(getWhdResaleIssue(noResale, 500), null, "可用实重估算销毁费时只需输入逆向费");
+assert.equal(getWhdResaleIssue({ ...noResale, disposalRUB: 0 }), null, "用户确认无销毁扣费可显式填零");
+assert.match(getWhdResaleIssue({ resaleRate: 40, reverseLogisticsRUB: 70 }, 500), /二次成交价/);
 assert.equal(estimateWhdDisposalRUB(200), 25);
 assert.equal(estimateWhdDisposalRUB(2500), 62.5);
 assert.equal(estimateWhdDisposalRUB(9000), 125);
@@ -67,5 +82,27 @@ const quote = estimateAfterSales(caseSettings, costs, 120, 30);
 assert.equal(quote.whdResales.length, 1);
 near(quote.caseLosses[0].lossPerOrder, 98, "WHD 净支出增加首单售后损失，正向运输仍发生");
 near(afterSalesLossLine(caseSettings, costs).loss.fixed, quote.expectedLoss, "正算与反推采用同一条售后费用线");
+assert.match(getAfterSalesIssue({ ...caseSettings, refused: { ...caseSettings.refused, whd: noResale } }, 0), /销毁费/);
+assert.equal(getAfterSalesIssue({ ...caseSettings, refused: { ...caseSettings.refused, whd: noResale } }, 500), null);
+assert.equal(requiresWhdWarehouse(caseSettings), true);
+assert.match(getWhdPriceIssue(caseSettings, 499.99), /高于 ₽500/);
+assert.match(getWhdPriceIssue(caseSettings, 500), /高于 ₽500/, "边界价不能纳入 WHD 入仓");
+assert.equal(getWhdPriceIssue(caseSettings, 500.01), null);
+assert.equal(getWhdPriceIssue({ mode: "overall", overall: { ...caseSettings.refused, rate: 0 } }, 450), null, "当前启用比例为零的 WHD 不拦截实际报价");
+
+const bundleCosts = { ...costs, orderItemCount: 3 };
+const bundleSettings = { mode: "detailed",
+  cancelled: { rate: 5, localCostRMB: 9 },
+  refused: { rate: 10, handling: "manual", manualLossRMB: 45, manualCostIncludesCpc: false },
+  returned: { rate: 7, handling: "local-resale", recoveryRMB: 30, localCostRMB: 6 },
+};
+const bundleOutcome = estimateAfterSales(bundleSettings, bundleCosts, 120, 25);
+near(bundleOutcome.caseLosses[0].lossPerOrder * 3, 9 + 2 * 3, "整单取消费用只计一次，加上每件分摊 CPC");
+near(bundleOutcome.caseLosses[1].lossPerOrder * 3, 45 + 2 * 3, "整单手填损失先分摊到三个商品");
+near(bundleOutcome.caseLosses[2].lossPerOrder * 3, 88 * 3 + 6 - 30, "整单额外费用和净回收各只计一次");
+const itemizedBundle = estimateAfterSales({ ...caseSettings,
+  refused: { ...caseSettings.refused, localCostRMB: 9 },
+}, bundleCosts, 120, 30);
+near(itemizedBundle.caseLosses[0].lossPerOrder * 3, 98 * 3 + 9, "WHD 拆算各件独立，整单额外费用只计一次");
 
 console.log("售后上架测算通过：默认与自定义情景、发货前取消、VAT 冲回、WHD 分支与旧配置。");

@@ -55,7 +55,7 @@ function toCents(price: number, end: "min" | "max") {
 function getPriceRange(channel: ShippingChannel, preferred: CalculationInput["valueLimitCurrency"], rate: number, backendPriceRMB?: number): ChannelRange | null {
   const { currency, min, max } = getShippingValueRange(channel, preferred);
   const currencyRate = currency === "RUB" ? rate : 1;
-  if (backendPriceRMB && usesBackendShippingValue(channel)) {
+  if (typeof backendPriceRMB === "number" && Number.isFinite(backendPriceRMB) && backendPriceRMB > 0 && usesBackendShippingValue(channel)) {
     const value = backendPriceRMB * currencyRate;
     if ((min !== undefined && compareCurrencyAmount(value, min) < 0) || (max !== undefined && compareCurrencyAmount(value, max) > 0)) return null;
     return { channel, firstCent: 1, lastCent: Infinity, contains: (price) => price > 0 };
@@ -97,13 +97,14 @@ export function calculatePricingRecommendations(
   const settlement = asSettlementInput(input.targetPriceRMB);
   const pendingTax = isImportTaxPending(calculateImportVat(settlement, settlement.targetPriceRMB).basis);
   const empty = { targetMargin: target, current: null, recommended: null, keepLowerTier: null, higherTierTarget: null, boundary: null, pendingTax };
-  if (pendingTax || getAfterSalesIssue(input.afterSales) || !eligibleChannels.length) return empty;
+  if (getAfterSalesIssue(input.afterSales, input.weight) || !eligibleChannels.length) return empty;
 
   const ranges = eligibleChannels.map((channel) => getPriceRange(channel, input.valueLimitCurrency, rate, input.listingFees?.backendPriceRMB))
     .filter((range): range is ChannelRange => range !== null);
 
-  const quote = (priceRMB: number, channel: ShippingChannel): PricingOption => {
+  const quote = (priceRMB: number, channel: ShippingChannel): PricingOption | null => {
     const result = calculatePriceQuote(asSettlementInput(priceRMB), commission, channel);
+    if (isImportTaxPending(result.importVat.basis) || result.afterSalesIssue) return null;
     const transportFee = result.costs.internationalShipping;
     const oglServiceFee = result.costs.oglServiceFee ?? 0;
     const profitMargin = result.afterSales?.profitMargin ?? result.profitMargin;
@@ -125,7 +126,8 @@ export function calculatePricingRecommendations(
     const choices = ranges.filter((range) => range.contains(price));
     const preferredRange = preferredId && choices.find(({ channel }) => channel.id === preferredId);
     if (preferredRange) return quote(price, preferredRange.channel);
-    return choices.map(({ channel }) => quote(price, channel)).sort(moreProfitable)[0] ?? null;
+    return choices.map(({ channel }) => quote(price, channel))
+      .filter((option): option is PricingOption => option !== null).sort(moreProfitable)[0] ?? null;
   };
   const solve = (channel: ShippingChannel, floorCents?: number) => {
     const floorPrice = (floorCents ?? 0) / 100;
@@ -136,7 +138,7 @@ export function calculatePricingRecommendations(
     const price = cents / 100;
     if (!getPriceRange(channel, input.valueLimitCurrency, rate, input.listingFees?.backendPriceRMB)?.contains(price)) return null;
     const result = quote(price, channel);
-    return result.meetsTarget ? result : null;
+    return result?.meetsTarget ? result : null;
   };
 
   const solvedByChannel = new Map<string, PricingOption>();

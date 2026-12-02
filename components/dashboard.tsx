@@ -18,7 +18,7 @@ import { calculatePriceQuote, calculateSettlementScenario, findBreakEvenSettleme
 import { PricingRecommendationPanel } from "@/components/pricing-recommendation-panel";
 import type { PricingRecommendations } from "@/lib/pricing-recommendations";
 import { PRICING_PREFERENCES, summarizePricingOptions, type PricingPreference } from "@/lib/pricing-option-summary";
-import { calculateImportVat, importTaxPendingMessage, IMPORT_VAT_RATE } from "@/lib/import-vat";
+import { calculateImportVat, IMPORT_VAT_RATE } from "@/lib/import-vat";
 import { getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, rubToCny } from "@/lib/currency";
 import { calculateOzonPricing } from "@/lib/ozon-pricing";
 import { isProfitMarginBelowThreshold } from "@/lib/profit-threshold";
@@ -49,12 +49,17 @@ interface DashboardProps {
   onSelectChannel: (channel: ShippingChannel) => void;
   profitCurve: { priceRMB: number; priceRUB: number; profit: number | null; commissionRate: number | null }[];
   multiItemProfit: {
-    profitPerItem: number;
-    totalProfit: number;
-    profitMargin: number;
-    channelName: string;
-    estimated: boolean;
+    issue: string | null;
+    profit: {
+      profitPerItem: number;
+      totalProfit: number;
+      profitMargin: number;
+      channelName: string;
+      estimated: boolean;
+    } | null;
   } | null;
+  profitEstimateIssue: string | null;
+  signedEstimateIssue: string | null;
   sixTierPricing: Array<{
     label: string;
     profitMargin: number;
@@ -93,6 +98,8 @@ export function Dashboard({
   selectedChannel,
   profitCurve,
   multiItemProfit,
+  profitEstimateIssue,
+  signedEstimateIssue,
   sixTierPricing,
   pricingRecommendations,
   pricingRecommendationIssue,
@@ -188,7 +195,7 @@ export function Dashboard({
   const breakdownTaxes = result.taxes;
   const breakdownProfit = result.netProfit;
   const breakdownLabel = breakdownBasis === "sale" ? "售价" : "预计回款";
-  const importVat = calculateImportVat(settlementInput, effectiveTargetPriceRMB);
+  const importVat = result.importCustoms ?? calculateImportVat(settlementInput, effectiveTargetPriceRMB);
   const importVatPercent = activeSettlement.grossRevenue > 0 ? importVat.amount / activeSettlement.grossRevenue * 100 : 0;
   const importVatRate = (IMPORT_VAT_RATE * 100).toFixed(0);
 
@@ -203,7 +210,9 @@ export function Dashboard({
 
   const planningProfit = result.afterSales?.netProfit ?? result.netProfit;
   const planningMargin = result.afterSales?.profitMargin ?? result.profitMargin;
-  const verdict = planningProfit < 0
+  const verdict = profitEstimateIssue
+    ? { label: "部分成本待估", className: "bg-amber-50 text-amber-700 border-amber-200" }
+    : planningProfit < 0
     ? { label: "不建议上架", className: "bg-red-50 text-red-700 border-red-200" }
     : shippingChannels.available.length === 0
       ? { label: "物流不可发", className: "bg-red-50 text-red-700 border-red-200" }
@@ -252,15 +261,16 @@ export function Dashboard({
 
   const selectedShippingName = selectedChannel?.thirdParty || selectedChannel?.name || shippingChannels.available[0]?.thirdParty || shippingChannels.available[0]?.name || "暂无可用物流";
   const targetMarginFloor = Math.max(0, profitWarningThreshold ?? 0);
-  const targetProfitFloor = effectiveTargetPriceRMB > 0 ? effectiveTargetPriceRMB * (targetMarginFloor / 100) : 0;
+  const planningRevenue = result.afterSales?.expectedRevenue ?? effectiveTargetPriceRMB;
+  const targetProfitFloor = planningRevenue * (targetMarginFloor / 100);
   const currentAdCost = result.costs.cpaCost + result.costs.cpcCost;
   const breakEvenAdCost = result.adRiskControl
     ? effectiveTargetPriceRMB * result.adRiskControl.breakEvenACOS / 100
-    : Math.max(0, result.netProfit + currentAdCost);
+    : Math.max(0, planningProfit + currentAdCost);
   const breakEvenAcosLimit = effectiveTargetPriceRMB > 0
     ? (result.adRiskControl?.breakEvenACOS ?? (breakEvenAdCost / effectiveTargetPriceRMB) * 100)
     : 0;
-  const targetProfitAdRoom = result.netProfit - targetProfitFloor;
+  const targetProfitAdRoom = planningProfit - targetProfitFloor;
   const testAcosLimit = Math.max(0, breakEvenAcosLimit * 0.7);
   const isBelowTargetProfitAfterAds = !result.adRiskControl?.isOverBudget && targetProfitAdRoom < 0;
 
@@ -304,7 +314,7 @@ export function Dashboard({
       const scenario = calculateExchangeScenario(percent);
       return {
         label: percent === 0 ? "当前" : `${percent > 0 ? "+" : ""}${percent}%`,
-        value: scenario.profit,
+        value: scenario.pendingTax || scenario.afterSalesIssue ? null : scenario.profit,
         rate: scenario.exchangeRate,
         priceRMB: scenario.priceRMB,
       };
@@ -320,8 +330,8 @@ export function Dashboard({
   }, [calculateExchangeScenario, customDropPercent]);
 
   const breakEvenExchangeRate = useMemo(
-    () => findBreakEvenSettlementRate(settlementInput, commission, selectedChannel),
-    [commission, selectedChannel, settlementInput]
+    () => profitEstimateIssue ? null : findBreakEvenSettlementRate(settlementInput, commission, selectedChannel),
+    [commission, profitEstimateIssue, selectedChannel, settlementInput]
   );
 
   const adImpactRows = useMemo(() => [5, 10, 15].map((acos) => {
@@ -337,6 +347,9 @@ export function Dashboard({
   }), [commission, selectedChannel, settlementInput]);
 
   if (activeSubTab === "charts") {
+    if (profitEstimateIssue) {
+      return <div role="status" className="rounded-lg border border-border bg-secondary p-3 text-sm text-muted-foreground">利润曲线和压力测试待估。{profitEstimateIssue}</div>;
+    }
     return (
       <div className="space-y-3">
         <Card>
@@ -429,11 +442,13 @@ export function Dashboard({
                     <div className="font-bold">回款汇率恶化 {row.worsenPercent}%</div>
                     <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">1 CNY = {row.exchangeRate.toFixed(2)} RUB，回款 ¥{row.priceRMB.toFixed(2)}</div>
                   </div>
-                  <span className={`self-center font-black tabular-nums ${getFinanceTextClass(row.profit)}`}>利润 ¥{row.profit.toFixed(2)}</span>
+                  {row.pendingTax || row.afterSalesIssue
+                    ? <span className="self-center font-semibold text-muted-foreground">{row.afterSalesIssue ?? "进口税费待估"}</span>
+                    : <span className={`self-center font-black tabular-nums ${getFinanceTextClass(row.profit)}`}>利润 ¥{row.profit.toFixed(2)}</span>}
                 </div>
               ))}
               <div className="rounded-lg border border-primary/25 bg-accent px-3 py-2 text-xs text-primary">
-                {result.netProfit <= 0 ? (
+                {planningProfit <= 0 ? (
                   <span>当前已低于保本口径，需先提高售价或降低固定成本。</span>
                 ) : breakEvenExchangeRate ? (
                   <span>保本汇率约为 <b className="tabular-nums">1 CNY = {breakEvenExchangeRate.toFixed(2)} RUB</b>，高于该值后利润转弱。</span>
@@ -460,7 +475,9 @@ export function Dashboard({
                     模拟汇率 <b className="text-foreground tabular-nums">1 CNY = {manualExchangeScenario.exchangeRate.toFixed(2)} RUB</b>
                   </div>
                   <div className="rounded-lg bg-secondary px-3 py-2 text-muted-foreground">
-                    模拟净利 <b className={`tabular-nums ${getFinanceTextClass(manualExchangeScenario.profit)}`}>¥{manualExchangeScenario.profit.toFixed(2)}</b>
+                    模拟净利 {manualExchangeScenario.pendingTax || manualExchangeScenario.afterSalesIssue
+                      ? <b>{manualExchangeScenario.afterSalesIssue ?? "进口税费待估"}</b>
+                      : <b className={`tabular-nums ${getFinanceTextClass(manualExchangeScenario.profit)}`}>¥{manualExchangeScenario.profit.toFixed(2)}</b>}
                   </div>
                 </div>
               </div>
@@ -542,26 +559,27 @@ export function Dashboard({
               </div>
               <div>
                 <div className="text-[11px] text-muted-foreground">平台结算扣费（佣金/物流/税/广）</div>
-                <div className="mt-0.5 font-extrabold text-foreground tabular-nums">−¥{activeSettlement.platformDeductions.toFixed(2)}</div>
+                <div className="mt-0.5 font-extrabold text-foreground tabular-nums">{signedEstimateIssue ? "待估" : `−¥${activeSettlement.platformDeductions.toFixed(2)}`}</div>
               </div>
               <div>
                 <div className="text-[11px] text-muted-foreground">
-                  平台结算回款{activeSettlement.platformPayout < 0 ? "（需补缴）" : "（提现前）"}
+                  平台结算回款{!signedEstimateIssue && activeSettlement.platformPayout < 0 ? "（需补缴）" : "（提现前）"}
                 </div>
                 <div className={`mt-0.5 font-extrabold tabular-nums ${activeSettlement.platformPayout >= 0 ? "text-primary" : "text-profit-neg"}`}>
-                  ¥{activeSettlement.platformPayout.toFixed(2)}
+                  {signedEstimateIssue ? "待估" : `¥${activeSettlement.platformPayout.toFixed(2)}`}
                 </div>
               </div>
               <div>
                 <div className="text-[11px] text-muted-foreground">
-                  提现到手（扣 {input.withdrawalFee}% 提现费 ¥{activeSettlement.withdrawalFee.toFixed(2)}）
+                  提现到手{!signedEstimateIssue && `（扣 ${input.withdrawalFee}% 提现费 ¥${activeSettlement.withdrawalFee.toFixed(2)}）`}
                 </div>
                 <div className={`mt-0.5 font-extrabold tabular-nums ${getFinanceTextClass(activeSettlement.netPayout)}`}>
-                  ¥{activeSettlement.netPayout.toFixed(2)}
+                  {signedEstimateIssue ? "待估" : `¥${activeSettlement.netPayout.toFixed(2)}`}
                 </div>
               </div>
             </div>
 
+            {signedEstimateIssue ? <p role="status" className="text-xs text-muted-foreground">签收利润和构成占比待估。{signedEstimateIssue}</p> : <>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="font-semibold text-muted-foreground tabular-nums">
                 {breakdownBasis === "sale" ? "订单收入分母" : "平台结算回款分母"}{" "}
@@ -665,21 +683,18 @@ export function Dashboard({
                 )}
               </>
             )}
-            {!selectedChannel && <p className="mt-2 text-xs text-amber-800">暂无可发物流，当前利润为未计运费的估算。</p>}
-            {importTaxPendingMessage(importVat.basis) && (
-              <p className="mt-2 text-xs text-amber-800">当前利润暂未扣除进口税费。{importTaxPendingMessage(importVat.basis)}</p>
-            )}
+            </>}
             {input.multiItemCount > 1 && (
               <div className="mt-2 rounded-md border border-border bg-secondary px-2.5 py-1.5 text-xs">
-                {multiItemProfit ? (
+                {multiItemProfit?.profit ? (
                   <>
-                    <p>{input.multiItemCount} 件装 · {multiItemProfit.channelName} · 整单{result.afterSales ? "预计" : "签收"}净利 <b>¥{multiItemProfit.totalProfit.toFixed(2)}</b> · 单件 ¥{multiItemProfit.profitPerItem.toFixed(2)}</p>
-                    <p className="text-muted-foreground">{multiItemProfit.estimated ? "包装估算，按短边叠放或单件重量乘数量。可填写合箱实测数据。" : "按填写的整箱尺寸和实重校验渠道后计算。"}</p>
+                    <p>{input.multiItemCount} 件装 · {multiItemProfit.profit.channelName} · 整单{result.afterSales ? "预计" : "签收"}净利 <b>¥{multiItemProfit.profit.totalProfit.toFixed(2)}</b> · 单件 ¥{multiItemProfit.profit.profitPerItem.toFixed(2)}</p>
+                    <p className="text-muted-foreground">{multiItemProfit.profit.estimated ? "包装估算，按短边叠放或单件重量乘数量。可填写合箱实测数据。" : "按填写的整箱尺寸和实重校验渠道后计算。"}</p>
                   </>
-                ) : <p className="text-amber-800">暂无符合整单货值和重量的渠道，无法估算多件装利润。</p>}
+                ) : <p className="text-amber-800">多件装利润待估。{multiItemProfit?.issue}</p>}
               </div>
             )}
-            {breakdownProfit < 0 && (
+            {!signedEstimateIssue && breakdownProfit < 0 && (
               <div className={`mt-2 text-xs font-medium ${getFinanceTextClass(breakdownProfit)}`}>
                 ⚠ 当前订单收入低于总成本，亏损 ¥{Math.abs(breakdownProfit).toFixed(2)}。
               </div>
@@ -697,6 +712,9 @@ export function Dashboard({
                 估算关税 ¥{importVat.dutyRMB.toFixed(2)}。{input.importVat?.dutyPayer === "seller" ? "卖家承担，计入总成本。" : "买家承担，单列展示。"}
               </p>
             )}
+            {importVat.assessedDutyRMB > 0 && importVat.dutyRMB === 0 && importVat.basis === "customs" && (
+              <p className="mt-2 text-xs text-muted-foreground">应付关税 ¥{importVat.assessedDutyRMB.toFixed(2)} 计入进口 VAT 税基。关税扣费已关闭。</p>
+            )}
           </div>
         </CardContent>
       </Card>
@@ -708,9 +726,9 @@ export function Dashboard({
           </CardHeader>
           <CardContent className="space-y-2 px-4 pb-4 text-xs">
             <div className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
-              <span>正常签收每单净利 <b>¥{result.netProfit.toFixed(2)}</b></span>
-              <span>每笔下单预计净利 <b className={getFinanceTextClass(result.afterSales.netProfit)}>¥{result.afterSales.netProfit.toFixed(2)}</b></span>
-              <span>售后调整后利润率 <b>{result.afterSales.profitMargin.toFixed(2)}%</b></span>
+              <span>正常签收每单净利 <b>{signedEstimateIssue ? "待估" : `¥${result.netProfit.toFixed(2)}`}</b></span>
+              <span>每笔下单预计净利 <b className={getFinanceTextClass(profitEstimateIssue ? undefined : result.afterSales.netProfit)}>{profitEstimateIssue ? "待估" : `¥${result.afterSales.netProfit.toFixed(2)}`}</b></span>
+              <span>售后调整后利润率 <b>{profitEstimateIssue ? "待估" : `${result.afterSales.profitMargin.toFixed(2)}%`}</b></span>
             </div>
             {result.afterSales.caseLosses.filter(({ rate }) => rate > 0).map(({ id, label, rate, expectedLoss }) => (
               <p className="tabular-nums" key={id}>{label} {rate.toFixed(2)}% · 每笔下单分摊 ¥{expectedLoss.toFixed(2)}</p>
@@ -718,7 +736,7 @@ export function Dashboard({
             {result.afterSales.whdResales.map(({ label, netRecoveryRMB, resaleRate }) => (
               <p className="tabular-nums" key={label}>{label} · WHD 每件预计净回收（{resaleRate}% 再售） <b className={getFinanceTextClass(netRecoveryRMB)}>¥{netRecoveryRMB.toFixed(2)}</b></p>
             ))}
-            {result.afterSales.overallScenarios.length > 0 && (
+            {!profitEstimateIssue && result.afterSales.overallScenarios.length > 0 && (
               <div className="grid gap-1.5 sm:grid-cols-3" aria-label="总体售后情景">
                 {result.afterSales.overallScenarios.map(({ id, label, rate, netProfit, profitMargin }) => (
                   <div key={id} className="rounded border border-border px-2 py-1.5 tabular-nums">
@@ -848,11 +866,14 @@ export function Dashboard({
                       <span>适用：{focusedTier.description}</span>
                       {focusedOzonPricing?.isValid && (
                         <span>
-                          最高价格 <strong className="text-foreground">¥{focusedOzonPricing.highestPriceRMB}</strong> (₽{focusedOzonPricing.highestPriceRUB.toLocaleString()})
+                          按系数推导最高价 <strong className="text-foreground">¥{focusedOzonPricing.highestPriceRMB}</strong> (₽{focusedOzonPricing.highestPriceRUB.toLocaleString()})
                           {" · "}
                           划线价 <strong className="text-foreground">¥{focusedOzonPricing.strikePriceRMB}</strong> (₽{focusedOzonPricing.strikePriceRUB.toLocaleString()})
                         </span>
                       )}
+                      {input.listingFees?.backendPriceRMB ? (
+                        <span>本档计费后台价 <strong className="text-foreground">¥{input.listingFees.backendPriceRMB.toFixed(2)}</strong></span>
+                      ) : null}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -866,7 +887,7 @@ export function Dashboard({
                           className="gap-1"
                         >
                           <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>复制最高价</span>
+                          <span>复制推导最高价</span>
                         </Button>
                         <Button
                           type="button"
@@ -911,12 +932,12 @@ export function Dashboard({
               { label: "推荐物流", value: selectedShippingName, sub: "性价比优先", tone: "text-foreground" },
               {
                 label: "广告上限",
-                value: `¥${breakEvenAdCost.toFixed(2)}`,
-                sub: `保本 ACOS ${breakEvenAcosLimit.toFixed(1)}%，剩余 ¥${targetProfitAdRoom.toFixed(2)}`,
+                value: profitEstimateIssue ? "待估" : `¥${breakEvenAdCost.toFixed(2)}`,
+                sub: profitEstimateIssue ?? `保本 ACOS ${breakEvenAcosLimit.toFixed(1)}%，剩余 ¥${targetProfitAdRoom.toFixed(2)}`,
                 tone: result.adRiskControl?.isOverBudget ? "text-red-600" : "text-amber-600",
               },
-              { label: "主要风险", value: shippingChannels.available.length === 0 ? "物流不可发" : result.isVolumetric ? "计抛偏高" : result.profitMargin < 10 ? "利润偏低" : "关注汇率", sub: "建议复核方案", tone: "text-amber-700" },
-              { label: "优化方向", value: result.netProfit >= 0 ? "降低采购成本" : "提高售价", sub: "提升利润空间", tone: getFinanceTextClass(result.netProfit) },
+              { label: "主要风险", value: shippingChannels.available.length === 0 ? "物流不可发" : profitEstimateIssue ? "成本待估" : result.isVolumetric ? "计抛偏高" : planningMargin < 10 ? "利润偏低" : "关注汇率", sub: "建议复核方案", tone: "text-amber-700" },
+              { label: "优化方向", value: profitEstimateIssue ? "补齐计费参数" : planningProfit >= 0 ? "降低采购成本" : "提高售价", sub: "提升利润空间", tone: getFinanceTextClass(planningProfit) },
             ].map((item) => (
               <div key={item.label} className="border-l border-amber-200 pl-3 first:border-l-0 first:pl-0">
                 <div className="text-[11px] font-bold text-muted-foreground">{item.label}</div>

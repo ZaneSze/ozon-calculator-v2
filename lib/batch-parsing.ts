@@ -8,6 +8,8 @@ export interface BatchInputRow extends Partial<CalculationInput> {
   targetPrice?: { amount: number; currency: Exclude<Currency, "CNY"> };
   targetPriceError?: string;
   backendPriceError?: string;
+  customsDutyRMB?: number;
+  customsDutyError?: string;
 }
 
 export interface BatchParseResult {
@@ -131,6 +133,13 @@ export function parseBatchInput(csvContent: string): BatchParseResult {
           else row.backendPriceError = "后台最高价格须填有效的人民币正数";
         }
       }
+      else if (/^(?:整票)?手动关税(?:\s*\((?:CNY|RMB|人民币|元|¥)\))?$/i.test(key)) {
+        if (value) {
+          const amount = numberPattern.test(value) ? parseEuropeanNumber(value) : NaN;
+          if (Number.isFinite(amount) && amount >= 0) row.customsDutyRMB = amount;
+          else row.customsDutyError = "手动关税须为有效的人民币非负金额";
+        }
+      }
       else if (key.includes("长度")) row.length = parseNumeric(value);
       else if (key.includes("宽度")) row.width = parseNumeric(value);
       else if (key.includes("高度")) row.height = parseNumeric(value);
@@ -154,6 +163,7 @@ export function parseBatchInput(csvContent: string): BatchParseResult {
       missingCore.length ? `缺少核心字段：${missingCore.join("、")}` : "",
       row.targetPriceError,
       row.backendPriceError,
+      row.customsDutyError,
     ].filter(Boolean);
     if (issues.length > 0) {
       errors.push(`第 ${i + 1} 行 ${issues.join("，")}`);

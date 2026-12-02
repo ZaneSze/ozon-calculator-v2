@@ -79,10 +79,11 @@ function taxContext({ importVat, exchangeRate, quoteExchangeRate, customsReferen
   const quoteRate = positive(quoteExchangeRate) ? quoteExchangeRate : exchangeRate;
   // 候选价已按回款汇率折算。独立报关汇率先还原报价所用人民币，再按报关汇率估值。
   const customsValueFactor = positive(settings.customsRubPerCny) && positive(quoteRate) ? settings.customsRubPerCny / quoteRate : 1;
-  const goods = nonNegative(settings.customsValueEUR) && eurRMB > 0
-    ? { rate: 0, fixed: settings.customsValueEUR * eurRMB } : { rate: customsValueFactor, fixed: 0 };
+  const declaredValueEUR = nonNegative(settings.customsValueEUR) ? settings.customsValueEUR : undefined;
+  const goods = declaredValueEUR !== undefined && eurRMB > 0
+    ? { rate: 0, fixed: declaredValueEUR * eurRMB } : { rate: customsValueFactor, fixed: 0 };
   const gross = nonNegative(settings.customsWeightGrams) ? settings.customsWeightGrams : weight;
-  return { settings, regime, effectiveOn, paidOn, orderedOn, eurRMB, goods, kg: nonNegative(gross) ? gross / 1000 : 0 };
+  return { settings, regime, effectiveOn, paidOn, orderedOn, eurRMB, goods, declaredValueEUR, kg: nonNegative(gross) ? gross / 1000 : 0 };
 }
 
 export function isImportTaxPending(basis: Basis) {
@@ -97,7 +98,7 @@ export function importTaxPendingMessage(basis: Basis) {
 
 // 分别保留税额和关税的线性分段，反推售价与前向报价使用同一套税费。
 export function importVatBands(input: ImportVatInput): VatBand[] {
-  const { settings, regime, effectiveOn, paidOn, orderedOn, eurRMB, goods, kg } = taxContext(input);
+  const { settings, regime, effectiveOn, paidOn, orderedOn, eurRMB, goods, declaredValueEUR, kg } = taxContext(input);
   const vatEnabled = settings.enabled === true;
   const dutyEnabled = resolveCustomsDutyEnabled(settings);
   const band = (basis: Basis, from: number, to: number, vat = ZERO, assessedDuty = ZERO): VatBand => ({
@@ -110,14 +111,16 @@ export function importVatBands(input: ImportVatInput): VatBand[] {
   const lowVat = vatEnabled && regime === "planned2027" && paidOn >= effectiveOn && orderedOn >= effectiveOn;
   const lowBasis = lowVat ? "gross" : vatEnabled ? "before-start" : "off";
   const lowRate = lowVat ? { rate: IMPORT_VAT_RATE / (1 + IMPORT_VAT_RATE), fixed: 0 } : ZERO;
-  const forcedBand = regime === "planned2027" ? settings.valueBand ?? "auto" : "auto";
+  // 手选档位用于补充未知货值。已填 EUR 申报值时，直接用它判断法定门槛。
+  const forcedBand = regime === "planned2027" && declaredValueEUR === undefined ? settings.valueBand ?? "auto" : "auto";
   if (regime === "legacy" && !dutyEnabled) return [band(lowBasis, 0, Infinity)];
   if (regime === "legacy" && mode === "manual") {
     return nonNegative(settings.customsDutyRMB) ? [band(lowBasis, 0, Infinity, ZERO, { rate: 0, fixed: settings.customsDutyRMB })]
       : [band("missing-duty", 0, Infinity)];
   }
-  if (!eurRMB && (nonNegative(settings.customsValueEUR) || forcedBand === "auto")) return [band("missing-rate", 0, Infinity)];
-  const threshold = goods.rate === 0 ? (compareCurrencyAmount(goods.fixed, bound) <= 0 ? Infinity : 0) : bound / goods.rate;
+  if (!eurRMB && declaredValueEUR === undefined && forcedBand === "auto") return [band("missing-rate", 0, Infinity)];
+  const threshold = declaredValueEUR === undefined ? bound / goods.rate
+    : compareCurrencyAmount(declaredValueEUR, DUTY_FREE_EUR) <= 0 ? Infinity : 0;
   const intervals = forcedBand === "over200" ? [{ ...ALL_PRICES, above: true }]
     : forcedBand === "upTo200" ? [{ ...ALL_PRICES, above: false }]
       : [{ minExclusive: 0, maxInclusive: threshold, above: false }, { minExclusive: threshold, maxInclusive: Infinity, above: true }];
@@ -130,6 +133,7 @@ export function importVatBands(input: ImportVatInput): VatBand[] {
     const build = (start: number, end: number, duty: Line) => customsVat
       ? band("customs", start, end, { rate: (goods.rate + duty.rate) * IMPORT_VAT_RATE, fixed: (goods.fixed + duty.fixed) * IMPORT_VAT_RATE }, duty)
       : band(lowBasis, start, end, lowRate, duty);
+    if (customsVat && declaredValueEUR !== undefined && !eurRMB) return [band("missing-rate", from, to)];
     if (!covered) return [build(from, to, ZERO)];
     if (mode === "manual") {
       if (!nonNegative(settings.customsDutyRMB)) return [band("missing-duty", from, to)];
@@ -159,8 +163,8 @@ export function calculateImportVat(input: ImportVatInput, priceRMB: number) {
   const amount = price > 0 ? selected.rate * price + selected.fixed : 0;
   const dutyRMB = price > 0 ? selected.duty.rate * price + selected.duty.fixed : 0;
   const assessedDutyRMB = price > 0 ? selected.assessedDuty.rate * price + selected.assessedDuty.fixed : 0;
-  const { settings, goods, eurRMB, regime, effectiveOn } = taxContext(input);
-  const customsValueRMB = price * goods.rate + goods.fixed;
+  const { goods, eurRMB, declaredValueEUR, regime, effectiveOn } = taxContext(input);
+  const customsValueRMB = declaredValueEUR !== undefined && !eurRMB ? undefined : price * goods.rate + goods.fixed;
   return {
     basis: selected.basis,
     amount,
@@ -169,8 +173,8 @@ export function calculateImportVat(input: ImportVatInput, priceRMB: number) {
     sellerDutyRMB: price > 0 ? selected.sellerDuty.rate * price + selected.sellerDuty.fixed : 0,
     customsValueRMB,
     taxableBaseRMB: amount / IMPORT_VAT_RATE,
-    goodsValueEUR: nonNegative(settings.customsValueEUR) ? settings.customsValueEUR : eurRMB > 0 ? customsValueRMB / eurRMB : undefined,
-    valueSource: nonNegative(settings.customsValueEUR) ? "declared" as const : "sale-estimate" as const,
+    goodsValueEUR: declaredValueEUR ?? (eurRMB > 0 && customsValueRMB !== undefined ? customsValueRMB / eurRMB : undefined),
+    valueSource: declaredValueEUR !== undefined ? "declared" as const : "sale-estimate" as const,
     regime,
     effectiveOn,
   };

@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { loadTsModule } = require("./ts-module-loader");
-const { calculateMultiItemProfit, calculatePriceQuote, calculateSettlementScenario, reversePriceFromMargin } = loadTsModule("lib/calculator.ts");
+const { calculateExchangeRateStressTest, calculateMultiItemProfit, calculatePriceQuote, calculateSettlementScenario, findBreakEvenSettlementRate,
+  performFullCalculation, reversePriceFromMargin } = loadTsModule("lib/calculator.ts");
 const { calculatePricingRecommendations } = loadTsModule("lib/pricing-recommendations.ts");
 const { parseBatchInput } = loadTsModule("lib/batch-parsing.ts");
 
@@ -56,5 +57,62 @@ near(fbp.costs.cpcCost, 2);
 near(fbp.taxes.vatPayable, 3);
 assert.equal(parseBatchInput("SKU,一级类目,二级类目,重量(g),目标售价(RMB),后台最高价格(RMB)\nA,测试,商品,500,75,90").rows[0].listingFees.backendPriceRMB, 90);
 assert.match(parseBatchInput("SKU,一级类目,二级类目,重量(g),目标售价(RMB),后台最高价格(RMB)\nA,测试,商品,500,75,-10").rows[0].backendPriceError, /人民币正数/);
+
+// 手填 ¥8 CPC 和 ¥35 退损都按每笔下单，二件装不能各扣两次。
+const manualParcel = {
+  ...eligibleBox, cpcEnabled: true, listingFees: { ...base.listingFees, cpcCostPerOrderRMB: 8 },
+  afterSales: { mode: "overall", overall: { rate: 10, handling: "manual", manualLossRMB: 35 } },
+};
+const bundleChannel = { ...channel, maxValueRUB: 2000 };
+near(calculateMultiItemProfit(2, manualParcel, bundleChannel, commission).totalProfit,
+  (150 - 48 - 18 - 13.6 - 8) * .9 - 35 * .1);
+const clickParcel = { ...manualParcel, afterSales: undefined, cpcBillingMode: "bidCvr", cpcBid: 2, cpcConversionRate: 5,
+  listingFees: base.listingFees };
+near(calculateMultiItemProfit(2, clickParcel, bundleChannel, commission).totalProfit, 150 - 48 - 18 - 13.6 - 4);
+
+const withWhd = { ...base, purchaseCost: 1, domesticShipping: 0, packagingFee: 0, listingFees: undefined,
+  afterSales: { mode: "overall", overall: { rate: 10, handling: "local-resale", whdMode: "net", recoveryRMB: 0 } } };
+assert.match(calculatePriceQuote({ ...withWhd, targetPriceRMB: 50 }, commission).afterSalesIssue, /高于 ₽500/);
+assert.equal(calculatePriceQuote({ ...withWhd, targetPriceRMB: 50.01 }, commission).afterSalesIssue, null);
+near(reversePriceFromMargin(20, withWhd, commission, undefined).priceRMB, 50.01);
+assert.match(reversePriceFromMargin(20, { ...withWhd, listingFees: { backendPriceRMB: 50 } }, commission, undefined).error, /高于 ₽500/);
+
+const unknownDuty = { ...base, listingFees: undefined, afterSales: undefined, targetPriceRMB: 75, purchaseCost: 3,
+  domesticShipping: 0, packagingFee: 0, importVat: { enabled: true, dutyMode: "manual", rubPerEur: 1 } };
+const openChannel = { ...channel, logisticsMode: "thirdParty", minValueRUB: undefined, fixFee: 0 };
+const knownLowTier = calculatePricingRecommendations(unknownDuty, commission, [openChannel], 20);
+assert.equal(knownLowTier.current, null, "手动关税缺失的高价不展示无税结果");
+assert.equal(knownLowTier.pendingTax, true);
+assert.ok(knownLowTier.recommended?.priceRMB < 20, "低货值已知税档仍可推荐");
+assert.equal(calculateSettlementScenario(unknownDuty, commission, openChannel, 11).pendingTax, true);
+assert.equal(findBreakEvenSettlementRate(unknownDuty, commission, openChannel), null);
+assert.equal(performFullCalculation(unknownDuty, commission, openChannel).adRiskControl, undefined);
+
+const forecastAds = performFullCalculation(base, commission, channel).adRiskControl;
+const breakEvenAdCost = base.targetPriceRMB * forecastAds.breakEvenACOS / 100;
+near(breakEvenAdCost, 23.6);
+const atAdCost = (cost) => calculatePriceQuote({ ...base, cpcEnabled: true,
+  listingFees: { ...base.listingFees, cpcCostPerOrderRMB: cost } }, commission, channel).afterSales.netProfit;
+near(atAdCost(breakEvenAdCost), 0);
+assert.ok(atAdCost(breakEvenAdCost + .01) < 0);
+
+const bulky = { ...base, length: 30, width: 30, height: 30 };
+const volumeLimited = { ...channel, billingType: "实际重量", volumetricDivisor: 6000 };
+assert.ok(reversePriceFromMargin(20, bulky, commission, undefined, [volumeLimited]).error,
+  "已配置的体积重限制在实重计费渠道也应与渠道筛选一致");
+assert.ok(calculateMultiItemProfit(1, bulky, volumeLimited, commission).error);
+const batchDuty = parseBatchInput("SKU,一级类目,二级类目,重量(g),目标售价(RMB),手动关税(RMB)\nA,测试,商品,500,75,0\nB,测试,商品,500,75,-1");
+assert.equal(batchDuty.rows[0].customsDutyRMB, 0);
+assert.match(batchDuty.rows[1].customsDutyError, /非负/);
+
+// VAT 开、关税支出关：手填关税本身不扣，VAT 中 ¥22 仍是人民币固定金额。
+const zeroCommission = { ...commission, tiers: [{ min: 0, max: Infinity, rate: 0 }] };
+const cnyDutySettings = { enabled: true, dutyEnabled: false, dutyMode: "manual", valueBand: "over200", customsDutyRMB: 100 };
+const stressInput = { ...base, targetPriceRMB: 2500, purchaseCost: 1200, domesticShipping: 0, packagingFee: 0,
+  listingFees: undefined, afterSales: undefined, importVat: cnyDutySettings };
+const expectedRate = (25000 * (1 - .22)) / (1200 + 100 * .22);
+near(findBreakEvenSettlementRate(stressInput, zeroCommission, null), expectedRate);
+near(calculateExchangeRateStressTest(2500, 10, zeroCommission, 0, 0, 1200, 0, 0, 0,
+  "RFBS", undefined, cnyDutySettings, 0).zeroProfitRate, expectedRate);
 
 console.log("独立定价验证通过：后台价与汇率、售后反推、多件装整票限制、仓库与广告费用、批量最高价。");

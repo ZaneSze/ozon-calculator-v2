@@ -22,19 +22,19 @@
  */
 
 import { CalculationInput, CalculationResult, CategoryCommission, CommissionTier, FulfillmentMode, ShippingChannel, UnavailableShippingChannel } from "./types";
-import { calculateShippingCost, evaluateDimensionInterceptions, evaluateValueInterceptions, evaluateWeightInterceptions, parseBillingWeight } from "./data-hub-context";
-import { cnyToRub, normalizeRubPerCny, rubToCny } from "./currency";
+import { calculateShippingCost, evaluateDimensionInterceptions, evaluateValueInterceptions, evaluateVolumetricWeightInterceptions, evaluateWeightInterceptions, parseBillingWeight } from "./data-hub-context";
+import { cnyToRub, compareCurrencyAmount as compareAtBoundary, normalizeRubPerCny, rubToCny } from "./currency";
 import { formatWeightWithKg } from "./weight-format";
 import { calculateOglServiceFee, getLogisticsMode } from "./ogl";
 import { calculateImportVat, compareVatThreshold, importVatBands, importTaxPendingMessage, isImportTaxPending, type ImportVatInput } from "./import-vat";
 import { getShippingEdgeChecks, getShippingValueRange } from "./shipping-eligibility";
-import { afterSalesLossLine, estimateAfterSales, getAfterSalesIssue } from "./after-sales";
+import { afterSalesLossLine, estimateAfterSales, getAfterSalesIssue, getWhdPriceIssue, requiresWhdWarehouse, WHD_MIN_PRICE_RUB } from "./after-sales";
 import { calculateListingCommission, calculateListingElectronicFee, getListingCommissionBands, getListingElectronicFeeBands, getListingPriceContext, usesBackendShippingValue } from "./listing-fees";
 
 // 佣金按卢布分取整。用真实查档的边界拆分，可覆盖费率反向跳变及费率表的空档。
 function commissionPriceBands(commission: CategoryCommission, input: CalculationInput) {
   const rate = input.exchangeRate;
-  const fixedBackend = input.listingFees?.backendPriceRMB;
+  const fixedBackend = getListingPriceContext(0, rate, input.listingFees, input.quoteExchangeRate).explicitBackendPrice;
   const starts = fixedBackend ? [] : getCommissionTiersForMode(commission, input.fulfillmentMode).flatMap((tier) => [
     (normalizeTierMin(tier) - 0.005) / rate,
     (normalizeTierMax(tier) + 0.005) / rate,
@@ -94,10 +94,14 @@ function getInputCpaShare(input: CalculationInput) {
 type ReversePriceResult = { priceRMB: number; commissionRate: number; channelId?: string; netProfit?: number; realizedMargin?: number; error?: string };
 
 function reversePriceByBands(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channel?: ShippingChannel, enforceValueLimits = false, storefrontScale = 100, minimumPriceRMB = 0): ReversePriceResult {
-  const afterSalesIssue = getAfterSalesIssue(input.afterSales);
+  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight);
   if (afterSalesIssue) return { priceRMB: 0, commissionRate: 0, error: afterSalesIssue };
   const rate = input.exchangeRate;
   if (!Number.isFinite(rate) || rate <= 0) return { priceRMB: 0, commissionRate: 0, error: "反推售价需要有效汇率" };
+  const backend = getListingPriceContext(0, rate, input.listingFees, input.quoteExchangeRate);
+  const fixedWhdIssue = backend.explicitBackendPrice ? getWhdPriceIssue(input.afterSales, backend.backendPriceRUB) : null;
+  if (fixedWhdIssue) return { priceRMB: 0, commissionRate: 0, error: fixedWhdIssue };
+  const whdMinimum = !backend.explicitBackendPrice && requiresWhdWarehouse(input.afterSales) ? WHD_MIN_PRICE_RUB / rate : 0;
   const weight = getChargeableWeight(input.length, input.width, input.height, input.weight, channel).chargeable;
   const transport = channel ? calculateShippingCost(channel, weight) : 0;
   const returnSplit = splitReturnCost(input.returnHandling, input.afterSales ? 0 : input.returnRate, input.purchaseCost, input.domesticShipping, transport);
@@ -140,7 +144,7 @@ function reversePriceByBands(targetMargin: number, input: CalculationInput, comm
         for (const otherTax of otherTaxBands) {
           const platformRate = basePlatformRate + service.rate + vat.rate + vat.sellerDuty.rate;
           const platformFixed = transport + returnSplit.platformReturnLoss + fixedCpc + tier.fixed + service.fixed + vat.fixed + vat.sellerDuty.fixed;
-          const lower = Math.max(tier.min, service.min, value.min, vat.minExclusive, otherTax.min, minimumSettlementPrice);
+          const lower = Math.max(tier.min, service.min, value.min, vat.minExclusive, otherTax.min, minimumSettlementPrice, whdMinimum);
           const upper = Math.min(tier.max, service.max, value.max, vat.maxInclusive, otherTax.max);
           if (lower > upper || lower === Infinity) continue;
 
@@ -186,7 +190,7 @@ function reversePriceByBands(targetMargin: number, input: CalculationInput, comm
               if (!Number.isFinite(price) || price >= best || compareVatThreshold(price, upper) > 0) continue;
               if (compareVatThreshold(price, vat.minExclusive) <= 0) continue;
               const quote = calculatePriceQuote({ ...input, targetPriceRMB: price }, commission, channel);
-              if (isImportTaxPending(quote.importVat.basis) || quote.commissionRate !== tier.tierRate) continue;
+              if (isImportTaxPending(quote.importVat.basis) || quote.afterSalesIssue || quote.commissionRate !== tier.tierRate) continue;
               const pricingProfit = quote.afterSales?.netProfit ?? quote.netProfit;
               const pricingRevenue = quote.afterSales?.expectedRevenue ?? price;
               if (pricingProfit + 0.0000001 < pricingRevenue * targetMargin / 100) continue;
@@ -210,17 +214,19 @@ function needsImportVatPricing(input: CalculationInput) {
 }
 
 function reverseAcrossChannels(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channels: ShippingChannel[], minimumPriceRMB = 0) {
-  const afterSalesIssue = getAfterSalesIssue(input.afterSales);
+  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight);
   if (afterSalesIssue) return { priceRMB: 0, commissionRate: 0, error: afterSalesIssue };
+  const backend = getListingPriceContext(0, input.exchangeRate, input.listingFees, input.quoteExchangeRate);
+  const fixedWhdIssue = backend.explicitBackendPrice ? getWhdPriceIssue(input.afterSales, backend.backendPriceRUB) : null;
+  if (fixedWhdIssue) return { priceRMB: 0, commissionRate: 0, error: fixedWhdIssue };
   if (importVatBands(input).every((band) => isImportTaxPending(band.basis))) return reversePriceByBands(targetMargin, input, commission);
   let best: ReversePriceResult = { priceRMB: 0, commissionRate: 0, error: "没有同时满足物流限制和目标利润率的渠道" };
   for (const channel of channels) {
     if (input.hasBattery && !channel.batteryAllowed || input.hasLiquid && !channel.liquidAllowed) continue;
-    const weight = getChargeableWeight(input.length, input.width, input.height, input.weight, channel).chargeable;
-    const minWeight = normalizeShippingLimit(channel.minWeight) ?? 0;
-    const maxWeight = normalizeShippingLimit(channel.maxWeight) ?? Infinity;
-    if (input.weight < minWeight || input.weight > maxWeight || weight > maxWeight) continue;
-    if (detectShippingDimensionLimits(input.length, input.width, input.height, channel).some(limit => limit.current > limit.limit)) continue;
+    const weight = getChargeableWeight(input.length, input.width, input.height, input.weight, channel);
+    if (evaluateWeightInterceptions(input.weight, channel, {}).length
+      || evaluateVolumetricWeightInterceptions(weight.volumetric, channel, {}).length
+      || evaluateDimensionInterceptions(input.length, input.width, input.height, channel, {}).length) continue;
     const solved = reversePriceByBands(targetMargin, input, commission, channel, true, 100, minimumPriceRMB);
     if (!solved.error && (best.error || solved.priceRMB < best.priceRMB)) best = solved;
   }
@@ -901,7 +907,7 @@ export function calculateExchangeRateStressTest(
     const vatBands = importVatBands({ importVat, exchangeRate: safeExchangeRate });
     const vat = vatBands.find((band) => pRMB <= band.maxInclusive) ?? vatBands[0];
     const fixedCustomsRMB = importVat?.dutyMode === "manual" || (importVat?.dutyMode === undefined && importVat?.customsDutyRMB != null)
-      ? (vat.basis === "customs" ? vat.duty.fixed * 0.22 : 0) + vat.sellerDuty.fixed : 0;
+      ? (vat.basis === "customs" ? vat.assessedDuty.fixed * 0.22 : 0) + vat.sellerDuty.fixed : 0;
     const weightedFixed = (safePlatformFixed + fixedCustomsRMB) * (1 - wRate) + sellerFixed;
     const dutyTaxRUB = (vat.fixed + vat.sellerDuty.fixed - fixedCustomsRMB) * safeExchangeRate;
     const netRateAfterPlatform = 1 - currentPlatformRate - vat.rate - vat.sellerDuty.rate;
@@ -1045,7 +1051,7 @@ export function calculateMultiItemProfit(
   const constraints = [
     ...evaluateWeightInterceptions(parcel.weight, shippingChannel, {}),
     ...evaluateDimensionInterceptions(parcel.length, parcel.width, parcel.height, shippingChannel, {}),
-    ...evaluateWeightInterceptions(weight.chargeable, shippingChannel, { minWeight: false }),
+    ...evaluateVolumetricWeightInterceptions(weight.volumetric, shippingChannel, {}),
     ...evaluateValueInterceptions(
       (backend ? pricing.backendPriceRMB : pricing.salePriceRUB / pricing.quoteRate) * normalizedItemCount,
       (backend ? pricing.backendPriceRUB : pricing.salePriceRUB) * normalizedItemCount,
@@ -1058,7 +1064,7 @@ export function calculateMultiItemProfit(
   const transportPerItem = calculateShippingCost(shippingChannel, weight.chargeable) / normalizedItemCount;
   const quote = calculatePriceQuote(input, commission, shippingChannel, { itemCount: normalizedItemCount, transportPerItem, weightGrams: parcel.weight });
   const taxIssue = importTaxPendingMessage(quote.importVat.basis);
-  const estimateIssue = getAfterSalesIssue(input.afterSales);
+  const estimateIssue = quote.afterSalesIssue;
   if (taxIssue || estimateIssue) return { error: taxIssue ?? estimateIssue ?? "测算条件不足", estimated: parcel.estimated } as const;
   const profit = quote.afterSales?.netProfit ?? quote.netProfit;
   return {
@@ -1413,7 +1419,7 @@ export function detectShippingDimensionLimits(
   const safeWidth = normalizeMoney(width);
   const safeHeight = normalizeMoney(height);
   const checks = getShippingEdgeChecks(safeLength, safeWidth, safeHeight, shippingChannel);
-  const outside = checks.find(({ current, limit }) => current > limit);
+  const outside = checks.find(({ current, limit }) => compareAtBoundary(current, limit) > 0);
   const near = outside ?? checks.find(({ current, limit }) => current >= limit * 0.95);
   if (near) warnings.push({
     type: "longEdge",
@@ -1428,7 +1434,8 @@ export function detectShippingDimensionLimits(
   const sumDimension = safeLength + safeWidth + safeHeight;
   const maxSumDimension = normalizeShippingLimit(shippingChannel.maxSumDimension);
   if (maxSumDimension !== undefined && sumDimension > 0) {
-    if (sumDimension >= maxSumDimension * 0.95 && sumDimension <= maxSumDimension) {
+    const exceedsLimit = compareAtBoundary(sumDimension, maxSumDimension) > 0;
+    if (sumDimension >= maxSumDimension * 0.95 && !exceedsLimit) {
       warnings.push({
         type: 'sum',
         current: sumDimension,
@@ -1436,7 +1443,7 @@ export function detectShippingDimensionLimits(
         warning: `⚠️ 边长总和接近限制 (${sumDimension}/${maxSumDimension} cm)`
       });
     }
-    if (sumDimension > maxSumDimension) {
+    if (exceedsLimit) {
       warnings.push({
         type: 'sum',
         current: sumDimension,
@@ -1493,7 +1500,8 @@ export function calculatePriceQuote(
   const importDutyFee = importVat.sellerDutyRMB / count;
   const commissionFee = calculateListingCommission(pricing, commissionRate, input.listingFees);
   const cpaCost = calculateCpaCost(input.cpaEnabled, input.cpaRate, priceRMB) * getInputCpaShare(input);
-  const cpcCost = calculateInputCpcCost({ ...input, exchangeRate: rate }, priceRMB);
+  // CPC 点击转化成本或手填金额以每笔订单计。百分比模式先算整单，再统一分摊。
+  const cpcCost = calculateInputCpcCost({ ...input, exchangeRate: rate }, orderPriceRMB) / count;
   const paymentFee = priceRMB * normalizePercent(input.paymentFee) / 100;
   const starPlanFee = priceRMB * getInputStarPlanRate(input) / 100;
   const ozonPremiumFee = priceRMB * getInputOzonPremiumRate(input) / 100;
@@ -1536,9 +1544,11 @@ export function calculatePriceQuote(
   const total = costBeforeTax + taxes.vatPayable + taxes.corporateTax;
   const netProfit = taxes.afterTaxNetProfit;
   // 签收扣款和按下单量加权的售后结果分开列示。
-  const afterSales = input.afterSales && !getAfterSalesIssue(input.afterSales) ? estimateAfterSales(input.afterSales, {
-    rubPerCny: input.exchangeRate,
+  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight) ?? getWhdPriceIssue(input.afterSales, pricing.backendPriceRUB);
+  const afterSales = input.afterSales && !afterSalesIssue ? estimateAfterSales(input.afterSales, {
+    rubPerCny: rate,
     itemWeightGrams: input.weight,
+    orderItemCount: count,
     productAndPacking: sellerSelfPaid,
     shipping: internationalShipping,
     advertising: { rate: 0, fixed: cpcCost },
@@ -1560,6 +1570,7 @@ export function calculatePriceQuote(
     },
     netProfit,
     afterSales,
+    afterSalesIssue,
     roi: total > 0 ? netProfit / total * 100 : 0,
     profitMargin: taxes.afterTaxProfitMargin,
     taxes,
@@ -1576,22 +1587,52 @@ export function calculateSettlementScenario(input: CalculationInput, commission:
   const priceRUB = cnyToRub(input.targetPriceRMB, input.exchangeRate);
   const quote = calculatePriceQuote({ ...input, quoteExchangeRate: input.quoteExchangeRate ?? input.exchangeRate,
     exchangeRate, targetPriceRMB: rubToCny(priceRUB, exchangeRate) }, commission, channel);
-  return { exchangeRate, priceRMB: quote.priceRMB, profit: quote.afterSales?.netProfit ?? quote.netProfit, commissionRate: quote.commissionRate };
+  return { exchangeRate, priceRMB: quote.priceRMB, profit: quote.afterSales?.netProfit ?? quote.netProfit,
+    commissionRate: quote.commissionRate, pendingTax: isImportTaxPending(quote.importVat.basis), afterSalesIssue: quote.afterSalesIssue };
 }
 
 export function findBreakEvenSettlementRate(input: CalculationInput, commission: CategoryCommission | undefined, channel: ShippingChannel | null): number | null {
-  const profitAt = (rate: number) => calculateSettlementScenario(input, commission, channel, rate).profit;
+  const profitAt = (rate: number) => {
+    const scenario = calculateSettlementScenario(input, commission, channel, rate);
+    return scenario.pendingTax || scenario.afterSalesIssue ? NaN : scenario.profit;
+  };
+  if (getAfterSalesIssue(input.afterSales, input.weight)) return null;
   let lower = normalizeRubPerCny(input.exchangeRate);
-  if (profitAt(lower) <= 0) return null;
+  if (!(profitAt(lower) > 0)) return null;
   let upper = lower * 2;
   for (let index = 0; index < 24 && profitAt(upper) > 0; index++) upper *= 2;
-  if (profitAt(upper) > 0) return null;
+  if (!(profitAt(upper) <= 0)) return null;
   for (let index = 0; index < 45; index++) {
     const trial = (lower + upper) / 2;
-    if (profitAt(trial) > 0) lower = trial;
+    const profit = profitAt(trial);
+    if (!Number.isFinite(profit)) return null;
+    if (profit > 0) lower = trial;
     else upper = trial;
   }
   return upper;
+}
+
+function calculateForecastAdBudget(input: CalculationInput, commission: CategoryCommission, channel: ShippingChannel | undefined, currentQuote: ReturnType<typeof calculatePriceQuote>) {
+  // 保留按单付费设置，只改变每笔下单分摊的 CPC 金额。
+  const profitAt = (cpc: number) => {
+    const quote = calculatePriceQuote({
+      ...input,
+      cpcEnabled: true,
+      listingFees: { ...input.listingFees, cpcCostPerOrderRMB: cpc },
+    }, commission, channel);
+    return quote.afterSales?.netProfit ?? quote.netProfit;
+  };
+  if (profitAt(0) < 0) return 0;
+  let lower = 0;
+  let upper = Math.max(1, currentQuote.priceRMB, currentQuote.costs.cpcCost);
+  for (let index = 0; index < 40 && profitAt(upper) >= 0; index++) upper *= 2;
+  if (profitAt(upper) >= 0) return upper + currentQuote.costs.cpaCost;
+  for (let index = 0; index < 40; index++) {
+    const mid = (lower + upper) / 2;
+    if (profitAt(mid) < 0) upper = mid;
+    else lower = mid;
+  }
+  return lower + currentQuote.costs.cpaCost;
 }
 
 
@@ -1628,7 +1669,7 @@ export function performFullCalculation(
     internationalShipping, oglServiceFee, cpcCost, cpaCost, returnCost } = quote.costs;
   const { activeCommission, priceRMB, priceRUB, commissionRate, importVat, netProfit } = quote;
   const fulfillmentMode = input.fulfillmentMode || "RFBS";
-  const cpaRateForM = input.cpaEnabled ? input.cpaRate : 0;
+  const cpaRateForM = input.cpaEnabled ? normalizePercent(input.cpaRate) * getInputCpaShare(input) : 0;
   const platformProgramRate = getInputPlatformProgramRate(input);
   const totalAdCost = cpcCost + cpaCost;
   const totalFixedCost = purchaseCost + domesticShipping + packagingFee + quote.costs.fbpWarehouse + internationalShipping
@@ -1644,7 +1685,7 @@ export function performFullCalculation(
   if (shippingChannel && !usesBackendShippingValue(shippingChannel) && shippingChannel.electronicFee === undefined) {
     warnings.push("当前物流渠道电子服务费待确认，可设置已含、适用费率或手填费用。");
   }
-  const afterSalesIssue = getAfterSalesIssue(input.afterSales);
+  const afterSalesIssue = quote.afterSalesIssue;
   if (afterSalesIssue) warnings.push(afterSalesIssue);
   if (calculateMarginalContribution(commissionRate, input.withdrawalFee, cpaRateForM, input.paymentFee, platformProgramRate) <= 0) {
     warnings.push("严重警告：平台抽成、广告率与手续费已耗尽售价收入。");
@@ -1661,7 +1702,7 @@ export function performFullCalculation(
     highProfit: priceFor(30),
   };
   if (isOgl) {
-    suggestions.push("OGL费用已包含运输费和物流平台电子服务费；取消、退货费用按当前退损假设预估，未另设统一官方逆向费率。");
+    suggestions.push("OGL 运费与适用的电子服务费分开核算。取消、退货成本使用当前售后测算设置。");
   }
 
   // 黑洞预警
@@ -1678,7 +1719,7 @@ export function performFullCalculation(
     fulfillmentMode
   );
   // 旧的跳档提示假设运输费不随价格变化；OGL跨组建议统一由定价矩阵给出。
-  if (blackHoleWarning && !isOgl && !vatAffectsPricing && !input.afterSales) {
+  if (blackHoleWarning && !isOgl && !vatAffectsPricing && !input.afterSales && !input.listingFees?.backendPriceRMB) {
     suggestions.push(blackHoleWarning);
   }
 
@@ -1687,16 +1728,20 @@ export function performFullCalculation(
   const wRate = normalizePercent(input.withdrawalFee) / 100;
   const platformPayoutBeforeAds = quote.settlement.platformPayout + totalAdCost;
   const nonPlatformRequired = quote.settlement.sellerSelfPaid + quote.settlement.domesticReturnLoss + quote.taxes.vatPayable;
-  const availableAdBudget = wRate < 1
+  const signedAdBudget = wRate < 1
     ? Math.max(0, platformPayoutBeforeAds - nonPlatformRequired / (1 - wRate))
     : 0;
+  const canEvaluateAds = !afterSalesIssue && !taxPendingMessage && priceRMB > 0;
+  const availableAdBudget = canEvaluateAds && quote.afterSales
+    ? calculateForecastAdBudget(input, activeCommission, shippingChannel, quote)
+    : signedAdBudget;
   const breakEvenACOS = priceRMB > 0 ? availableAdBudget / priceRMB * 100 : 0;
   
   // 计算当前 ACOS
   const currentACOS = priceRMB > 0 ? (totalAdCost / priceRMB) * 100 : 0;
   
   // 检测是否超预算：统一按当前 ACOS 是否超过保本 ACOS 判断，避免 CPA 率在 M 中扣除后再次被 totalAdCost 双扣。
-  const isOverBudget = currentACOS > breakEvenACOS + 0.0001 && totalAdCost > 0;
+  const isOverBudget = canEvaluateAds && currentACOS > breakEvenACOS + 0.0001 && totalAdCost > 0;
 
   // ROAS 警告与 ACOS 保本线共用同一口径，避免出现 ACOS 未超保本但 ROAS 单独报亏损。
   const roas = calculateROAS(priceRMB, totalAdCost);
@@ -1708,19 +1753,24 @@ export function performFullCalculation(
   }
   
   // CVR 灵敏度分析（仅当 CPC 启用时）
-  const cvrSensitivity = input.cpcEnabled && (input.cpcBillingMode || "bidCvr") === "bidCvr" && input.cpcConversionRate > 0
-    ? calculateCVRsensitivity(
-        input.cpcConversionRate,
-        input.cpcBid,
-        input.exchangeRate,
-        netProfit,
-        priceRMB
-      )
-    : undefined;
+  const cvr = normalizePercent(input.cpcConversionRate);
+  let cvrSensitivity: NonNullable<CalculationResult["adRiskControl"]>["cvrSensitivity"];
+  if (canEvaluateAds && input.cpcEnabled && (input.cpcBillingMode || "bidCvr") === "bidCvr"
+    && input.listingFees?.cpcCostPerOrderRMB === undefined && cvr > 0 && cvr < 100 && cpcCost > 0) {
+    const improved = calculatePriceQuote({ ...input, cpcConversionRate: Math.min(100, cvr + 1) }, activeCommission, shippingChannel);
+    const currentProfit = quote.afterSales?.netProfit ?? quote.netProfit;
+    const improvedProfit = improved.afterSales?.netProfit ?? improved.netProfit;
+    cvrSensitivity = {
+      costReduction: cpcCost - improved.costs.cpcCost,
+      profitIncreasePercent: currentProfit > 0 ? (improvedProfit - currentProfit) / currentProfit * 100 : 0,
+      currentCost: cpcCost,
+      newCost: improved.costs.cpcCost,
+    };
+  }
   
   // ===== 新增：智能提醒计算 =====
   // 佣金跳档感应
-  const commissionTierBoundary = isOgl || vatAffectsPricing || input.afterSales ? { isNearBoundary: false } : detectCommissionTierBoundary(
+  const commissionTierBoundary = isOgl || vatAffectsPricing || input.afterSales || input.listingFees?.backendPriceRMB ? { isNearBoundary: false } : detectCommissionTierBoundary(
     priceRUB,
     input.exchangeRate,
     activeCommission,
@@ -1761,6 +1811,7 @@ export function performFullCalculation(
     taxes: quote.taxes,
     importCustoms: importVat,
     afterSales: quote.afterSales,
+    afterSalesIssue,
     pricingStrategies,
     recommendedShipping: shippingChannel ?? null,
     shippingAlternatives: [],
@@ -1770,12 +1821,12 @@ export function performFullCalculation(
     chargeableWeight,
     isVolumetric,
     // 广告风控
-    adRiskControl: {
+    adRiskControl: canEvaluateAds ? {
       breakEvenACOS,
       currentACOS,
       isOverBudget,
       cvrSensitivity,
-    },
+    } : undefined,
     // 智能提醒
     smartAdvisor: {
       commissionTierBoundary,

@@ -35,13 +35,16 @@ export function estimateWhdDisposalRUB(itemWeightGrams?: number) {
   return Math.min(125, Math.max(1, itemWeightGrams / 1000) * 25);
 }
 
-export function getWhdResaleIssue(settings: WhdResaleSettings = {}): string | null {
+export function getWhdResaleIssue(settings: WhdResaleSettings = {}, itemWeightGrams?: number): string | null {
   const resaleRate = getWhdResaleRate(settings);
   if (!validAmount(resaleRate) || resaleRate > 100) return "WHD 成功再售率须介于 0% 和 100%";
   if (!validAmount(settings.reverseLogisticsRUB)) return "请填写 WHD 逆向入仓费，无扣费时填 0";
   if (resaleRate < 100) {
     if (settings.unsoldStorageRUB !== undefined && !validAmount(settings.unsoldStorageRUB)) return "未售出仓储费不能为负";
     if (settings.disposalRUB !== undefined && !validAmount(settings.disposalRUB)) return "销毁费不能为负";
+    if (settings.disposalRUB === undefined && estimateWhdDisposalRUB(itemWeightGrams) === undefined) {
+      return "请填写商品实重或未售出销毁费，无销毁扣费时填 0";
+    }
   }
   if (resaleRate === 0) return null;
   if (!validAmount(settings.salePriceRUB) || settings.salePriceRUB === 0) return "请填写大于 0 的二次成交价";
@@ -56,7 +59,7 @@ export function getWhdResaleIssue(settings: WhdResaleSettings = {}): string | nu
 
 /** 逆向入仓属于两个分支的共同成本，按每件只计一次。 */
 export function calculateWhdResale(settings: WhdResaleSettings | undefined, rubPerCny: number, itemWeightGrams?: number) {
-  if (!settings || getWhdResaleIssue(settings)) return undefined;
+  if (!settings || getWhdResaleIssue(settings, itemWeightGrams)) return undefined;
   const resaleRate = getWhdResaleRate(settings);
   const soldShare = resaleRate / 100;
   const salePriceRUB = soldShare ? settings.salePriceRUB ?? 0 : 0;

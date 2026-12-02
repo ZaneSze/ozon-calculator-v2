@@ -12,7 +12,7 @@ import {
 } from "./column-keywords";
 import { DEFAULT_COMMISSION_DATA, DEFAULT_SHIPPING_DATA } from "./default-data";
 import { buildColumnMapping, getFieldSchema, LOGISTICS_FIELDS } from "./constants";
-import { cnyToRub, compareCurrencyAmount } from "./currency";
+import { cnyToRub, compareCurrencyAmount as compareAtBoundary } from "./currency";
 import type { ValueLimitCurrency } from "./currency";
 import { getShippingEdgeChecks, getShippingValueRange } from "./shipping-eligibility";
 import {
@@ -69,7 +69,7 @@ export function evaluateWeightInterceptions(
   const minWeight = normalizePositiveLimit(channel.minWeight);
   const maxWeight = normalizePositiveLimit(channel.maxWeight);
 
-  if (interceptionConfig.minWeight !== false && minWeight !== undefined && safeWeight < minWeight) {
+  if (interceptionConfig.minWeight !== false && minWeight !== undefined && compareAtBoundary(safeWeight, minWeight) < 0) {
     reasons.push({
       dimension: "实重",
       code: "WEIGHT_TOO_LOW",
@@ -78,7 +78,7 @@ export function evaluateWeightInterceptions(
     });
   }
 
-  if (interceptionConfig.maxWeight !== false && maxWeight !== undefined && safeWeight > maxWeight) {
+  if (interceptionConfig.maxWeight !== false && maxWeight !== undefined && compareAtBoundary(safeWeight, maxWeight) > 0) {
     reasons.push({
       dimension: "实重",
       code: "WEIGHT_TOO_HIGH",
@@ -98,7 +98,7 @@ export function evaluateVolumetricWeightInterceptions(
   if (interceptionConfig.volumetricDivisor === false) return [];
   const safeVolumetricWeight = Number.isFinite(volumetricWeight) ? Math.max(0, volumetricWeight) : 0;
   const maxWeight = normalizePositiveLimit(channel.maxWeight);
-  if (maxWeight === undefined || safeVolumetricWeight <= maxWeight) return [];
+  if (maxWeight === undefined || compareAtBoundary(safeVolumetricWeight, maxWeight) <= 0) return [];
 
   return [{
     dimension: "体积重",
@@ -141,7 +141,7 @@ export function evaluateDimensionInterceptions(
   const safeHeight = Number.isFinite(height) ? Math.max(0, height) : 0;
   if (interceptionConfig.maxLength !== false) {
     const failed = getShippingEdgeChecks(safeLength, safeWidth, safeHeight, channel)
-      .find((check) => check.current > check.limit);
+      .find((check) => compareAtBoundary(check.current, check.limit) > 0);
 
     if (failed) {
       reasons.push({
@@ -155,7 +155,7 @@ export function evaluateDimensionInterceptions(
 
   const maxSumDimension = normalizePositiveLimit(channel.maxSumDimension);
   const sumDim = safeLength + safeWidth + safeHeight;
-  if (interceptionConfig.maxSumDimension !== false && maxSumDimension !== undefined && sumDim > maxSumDimension) {
+  if (interceptionConfig.maxSumDimension !== false && maxSumDimension !== undefined && compareAtBoundary(sumDim, maxSumDimension) > 0) {
     reasons.push({
       dimension: "尺寸总和",
       code: "SUM_DIMENSION_EXCEEDED",
@@ -180,8 +180,8 @@ export function evaluateValueInterceptions(
   const fallbackText = usedFallback ? "（所选口径缺失，使用备用货值口径）" : "";
   const rangeText = `${min !== undefined ? `${unit}${min}` : "无下限"}-${max !== undefined ? `${unit}${max}` : "无上限"}`;
 
-  const tooLow = min !== undefined && compareCurrencyAmount(current, min) < 0;
-  const tooHigh = max !== undefined && compareCurrencyAmount(current, max) > 0;
+  const tooLow = min !== undefined && compareAtBoundary(current, min) < 0;
+  const tooHigh = max !== undefined && compareAtBoundary(current, max) > 0;
   if (!tooLow && !tooHigh) return [];
 
   const code = tooLow ? "VALUE_TOO_LOW" : "VALUE_LIMIT";
@@ -1116,7 +1116,8 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
         // ========== 六维绝对拦截引擎（读取 interceptionConfig 判断是否启用） ==========
         
         // 维度一：货值拦截 (Value Limit)
-        const cargoValueRMB = backendParcelValueRMB && usesBackendShippingValue(channel) ? backendParcelValueRMB : priceRMB;
+        const cargoValueRMB = typeof backendParcelValueRMB === "number" && Number.isFinite(backendParcelValueRMB)
+          && backendParcelValueRMB > 0 && usesBackendShippingValue(channel) ? backendParcelValueRMB : priceRMB;
         const cargoValueRUB = cargoValueRMB === priceRMB ? priceRUB : cnyToRub(cargoValueRMB, rubPerCny);
         const valueInterceptions = evaluateValueInterceptions(cargoValueRMB, cargoValueRUB, channel, valueLimitCurrency);
         valueInterceptions.forEach((reason) => {

@@ -1398,7 +1398,9 @@ function ImportVatFields({ input, onChange, onOpenExchangeRates }: {
                   <SelectItem value="auto">按申报货值或成交价自动判断</SelectItem>
                 </SelectContent>
               </Select>
-              {mismatchedBand && <p className="text-xs text-amber-900">手选档位与估算货值不同。请核对申报货值，或改用自动判断。</p>}
+              {mismatchedBand && <p className="text-xs text-amber-900">{quote.valueSource === "declared"
+                ? "手选档位与已填申报货值不同，本次按申报货值判断档位。"
+                : "手选档位与按成交价估算的档位不同，请核对实际货值。"}</p>}
             </div>
           )}
           <div className="grid grid-cols-2 gap-2">
