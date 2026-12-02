@@ -4,17 +4,25 @@ import { parseDeliveryTime, parseValueRange } from "./logistics-parsing";
 
 export const OGL_SOURCE_URL = "https://global-help.ozonru.cn/zh/commissions/ozon-fees/ogl-rates";
 export const OGL_RATE_DATE = "2026-08-24";
+export const ELECTRONIC_FEE_MIN_RUB = 15;
+export const ELECTRONIC_FEE_MAX_RUB = 200;
+export const ELECTRONIC_FEE_RATE = 0.02;
 
 export function getLogisticsMode(channel: ShippingChannel): LogisticsMode {
   return channel.logisticsMode || (/\bOGL\b/i.test(`${channel.thirdParty} ${channel.name}`) ? "OGL" : "thirdParty");
 }
 
-// 电子服务费与运输费分开核算；上下限以卢布计价，随结算汇率换算。
+/** OGL 和符合条件的 Ozon 合作配送以卢布计算每票电子服务费。 */
+export function calculateElectronicFeeRub(parcelValueRUB: number): number {
+  if (!Number.isFinite(parcelValueRUB) || parcelValueRUB <= 0) return 0;
+  return Math.min(ELECTRONIC_FEE_MAX_RUB, Math.max(ELECTRONIC_FEE_MIN_RUB, parcelValueRUB * ELECTRONIC_FEE_RATE));
+}
+
+// 兼容原调用方式：只有 OGL，并且同一个汇率用于货值及费用折算。
 export function calculateOglServiceFee(channel: ShippingChannel | undefined | null, priceRMB: number, rubPerCny: number): number {
   if (!channel || getLogisticsMode(channel) !== "OGL") return 0;
   if (!Number.isFinite(rubPerCny) || rubPerCny <= 0) throw new Error("OGL费用计算需要有效的卢布/人民币汇率");
-  const valueRUB = Math.max(0, Number.isFinite(priceRMB) ? priceRMB : 0) * rubPerCny;
-  return valueRUB > 0 ? Math.min(200, Math.max(15, valueRUB * 0.02)) / rubPerCny : 0;
+  return calculateElectronicFeeRub(priceRMB * rubPerCny) / rubPerCny;
 }
 
 const normalize = (value: unknown) => String(value ?? "").replace(/[\s（），(),]/g, "").toLowerCase();

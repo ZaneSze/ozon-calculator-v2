@@ -2,6 +2,8 @@ import { calculatePriceQuote, reversePriceFromMargin } from "./calculator";
 import { cnyToRub, compareCurrencyAmount, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, normalizeRubPerCny } from "./currency";
 import { calculateImportVat, isImportTaxPending } from "./import-vat";
 import { getShippingValueRange } from "./shipping-eligibility";
+import { usesBackendShippingValue } from "./listing-fees";
+import { getAfterSalesIssue } from "./after-sales";
 import type { CalculationInput, CategoryCommission, ShippingChannel } from "./types";
 
 export interface PricingOption {
@@ -50,9 +52,14 @@ function toCents(price: number, end: "min" | "max") {
   return end === "min" ? Math.ceil(cents) : Math.floor(cents);
 }
 
-function getPriceRange(channel: ShippingChannel, preferred: CalculationInput["valueLimitCurrency"], rate: number): ChannelRange | null {
+function getPriceRange(channel: ShippingChannel, preferred: CalculationInput["valueLimitCurrency"], rate: number, backendPriceRMB?: number): ChannelRange | null {
   const { currency, min, max } = getShippingValueRange(channel, preferred);
   const currencyRate = currency === "RUB" ? rate : 1;
+  if (backendPriceRMB && usesBackendShippingValue(channel)) {
+    const value = backendPriceRMB * currencyRate;
+    if ((min !== undefined && compareCurrencyAmount(value, min) < 0) || (max !== undefined && compareCurrencyAmount(value, max) > 0)) return null;
+    return { channel, firstCent: 1, lastCent: Infinity, contains: (price) => price > 0 };
+  }
   const firstCent = Math.max(1, toCents((min ?? 0) / currencyRate, "min"));
   const lastCent = toCents((max ?? Infinity) / currencyRate, "max");
   if (!Number.isSafeInteger(firstCent) || firstCent > lastCent) return null;
@@ -90,15 +97,16 @@ export function calculatePricingRecommendations(
   const settlement = asSettlementInput(input.targetPriceRMB);
   const pendingTax = isImportTaxPending(calculateImportVat(settlement, settlement.targetPriceRMB).basis);
   const empty = { targetMargin: target, current: null, recommended: null, keepLowerTier: null, higherTierTarget: null, boundary: null, pendingTax };
-  if (pendingTax || !eligibleChannels.length) return empty;
+  if (pendingTax || getAfterSalesIssue(input.afterSales) || !eligibleChannels.length) return empty;
 
-  const ranges = eligibleChannels.map((channel) => getPriceRange(channel, input.valueLimitCurrency, rate))
+  const ranges = eligibleChannels.map((channel) => getPriceRange(channel, input.valueLimitCurrency, rate, input.listingFees?.backendPriceRMB))
     .filter((range): range is ChannelRange => range !== null);
 
   const quote = (priceRMB: number, channel: ShippingChannel): PricingOption => {
     const result = calculatePriceQuote(asSettlementInput(priceRMB), commission, channel);
     const transportFee = result.costs.internationalShipping;
     const oglServiceFee = result.costs.oglServiceFee ?? 0;
+    const profitMargin = result.afterSales?.profitMargin ?? result.profitMargin;
     return {
       priceRMB,
       priceRUB: cnyToRub(priceRMB, rate),
@@ -107,9 +115,9 @@ export function calculatePricingRecommendations(
       transportFee,
       oglServiceFee,
       shippingFee: transportFee + oglServiceFee,
-      netProfit: result.netProfit,
-      profitMargin: result.profitMargin,
-      meetsTarget: result.profitMargin + 1e-7 >= target,
+      netProfit: result.afterSales?.netProfit ?? result.netProfit,
+      profitMargin,
+      meetsTarget: profitMargin + 1e-7 >= target,
     };
   };
   const bestAt = (price: number, preferredId?: string | null) => {
@@ -120,18 +128,13 @@ export function calculatePricingRecommendations(
     return choices.map(({ channel }) => quote(price, channel)).sort(moreProfitable)[0] ?? null;
   };
   const solve = (channel: ShippingChannel, floorCents?: number) => {
-    const range = getShippingValueRange(channel, input.valueLimitCurrency);
     const floorPrice = (floorCents ?? 0) / 100;
-    // 如渠道在低价区间也可用，跳档后的方案从实际比较点起继续搜索。
-    const bounded = !floorCents ? channel : range.currency === "RUB"
-      ? { ...channel, minValueRUB: Math.max(range.min ?? 0, cnyToRub(floorPrice, rate)) }
-      : { ...channel, minValue: Math.max(range.min ?? 0, floorPrice) };
-    const solved = reversePriceFromMargin(target, settlement, commission, undefined, [bounded]);
+    const solved = reversePriceFromMargin(target, settlement, commission, undefined, [channel], floorPrice);
     if (solved.error || solved.priceRMB <= 0) return null;
     const cents = Math.round(solved.priceRMB * settlementRate / rate * 100);
     if (!Number.isSafeInteger(cents) || cents < (floorCents ?? 1)) return null;
     const price = cents / 100;
-    if (!getPriceRange(channel, input.valueLimitCurrency, rate)?.contains(price)) return null;
+    if (!getPriceRange(channel, input.valueLimitCurrency, rate, input.listingFees?.backendPriceRMB)?.contains(price)) return null;
     const result = quote(price, channel);
     return result.meetsTarget ? result : null;
   };

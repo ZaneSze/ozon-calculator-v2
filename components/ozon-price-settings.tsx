@@ -41,10 +41,15 @@ function PriceFactor({ label, base, mode, multiplier, price, onChange, onCopy }:
       <div className="flex items-center justify-between gap-1">
         <Label htmlFor={id} className="text-xs font-semibold">{label}系数</Label>
         {price && onCopy && (
-          <button type="button" aria-label={`复制${label}`} title={`复制${label}`}
+          <button
+            type="button"
+            aria-label={`复制${label}`}
+            title={`复制${label}`}
             onClick={() => onCopy(label, String(price.rmb))}
-            className="cursor-pointer rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-primary">
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border-[1.5px] border-primary/35 bg-accent px-2 py-0.5 text-[11px] font-semibold text-primary transition-colors hover:bg-primary/15"
+          >
             <Copy className="size-3" />
+            <span>复制</span>
           </button>
         )}
       </div>
@@ -92,9 +97,9 @@ export function OzonPriceSettings({ settings: savedSettings, targetPriceRMB, exc
   return (
     <fieldset className="min-w-0 space-y-2 rounded-lg border border-border bg-secondary p-2">
       <legend className="px-1 text-xs font-bold text-slate-800">最高价格与划线价</legend>
-      <div role="group" aria-label="价格计算方式" className="grid grid-cols-2 gap-2">
+      <div role="group" aria-label="价格计算方式" className="seg-tray grid w-full grid-cols-2">
         {MODES.map(({ value, label }) => (
-          <Button key={value} type="button" variant="segmented" size="lg" className="min-w-0 px-2 text-xs"
+          <Button key={value} type="button" variant="segmented" size="compact" className="w-full min-w-0 px-2 text-xs"
             aria-pressed={settings.mode === value} data-active={settings.mode === value}
             onClick={() => onChange({ ...settings, mode: value })}>{label}</Button>
         ))}

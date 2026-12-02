@@ -3,7 +3,7 @@ const XLSX = require("xlsx");
 const { loadTsModule } = require("./ts-module-loader");
 const { parseOglRows, isOglSheet, mergeShippingImport, calculateOglServiceFee, getLogisticsMode } = loadTsModule("lib/ogl.ts");
 const { selectShippingSheetNames, selectShippingSheets } = loadTsModule("lib/shipping-workbook.ts");
-const { performFullCalculation, reversePriceFromMargin, calculateSixTierPricing, calculateMultiItemProfit, calculateProfitCurve, calculateExchangeRateStressTest } = loadTsModule("lib/calculator.ts");
+const { calculatePriceQuote, performFullCalculation, reversePriceFromMargin, calculateSixTierPricing, calculateMultiItemProfit, calculateProfitCurve, calculateExchangeRateStressTest } = loadTsModule("lib/calculator.ts");
 const { parseBillingWeight, calculateShippingCost } = loadTsModule("lib/data-hub-context.tsx");
 const { DEFAULT_SHIPPING_DATA } = loadTsModule("lib/default-data.ts");
 const { DEFAULT_OGL_DATA } = loadTsModule("lib/ogl-default-data.ts");
@@ -73,19 +73,25 @@ for (const price of [10, 60, 100, 125, 125.01, 500, 1000]) {
   const trial = { ...input, targetPriceRMB: price };
   const result = performFullCalculation(trial, commission, small);
   const baseline = performFullCalculation(trial, commission, { ...small, logisticsMode: "thirdParty" });
-  near(baseline.netProfit - result.netProfit, calculateOglServiceFee(small, price, 12));
+  near(result.settlement.platformDeductions - baseline.settlement.platformDeductions, calculateOglServiceFee(small, price, 12));
+  near(baseline.netProfit - result.netProfit, calculateOglServiceFee(small, price, 12) - (baseline.costs.withdrawalFee - result.costs.withdrawalFee));
   const sum = Object.entries(result.costs).filter(([key]) => key !== "total").reduce((total, [, cost]) => total + cost, 0);
   near(sum, result.costs.total);
   near(price - result.costs.total, result.netProfit);
   const fixed = result.costs.purchase + result.costs.domesticShipping + result.costs.packaging + result.costs.internationalShipping + result.costs.returnCost;
-  near(calculateProfitCurve([price], 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", small)[0].profit, result.netProfit);
-  const stress = calculateExchangeRateStressTest(price, 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", small);
+  const platformFixed = result.costs.internationalShipping + result.settlement.platformReturnLoss;
+  near(calculateProfitCurve([price], 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", small, undefined, platformFixed)[0].profit, result.netProfit);
+  const stress = calculateExchangeRateStressTest(price, 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", small, undefined, platformFixed);
   const stressed = performFullCalculation({ ...trial, exchangeRate: 12 * 1.05, targetPriceRMB: price / 1.05 }, commission, small);
   near(stress.at5PercentDrop, stressed.netProfit);
-  near(calculateMultiItemProfit(1, trial, small, commission).totalProfit, result.netProfit);
-  const two = calculateMultiItemProfit(2, trial, small, commission);
-  const twoBaseline = calculateMultiItemProfit(2, trial, { ...small, logisticsMode: "thirdParty" }, commission);
-  near(twoBaseline.totalProfit - two.totalProfit, calculateOglServiceFee(small, price * 2, 12));
+  const feeTestChannel = { ...small, minValue: undefined, maxValue: undefined, minValueRUB: undefined, maxValueRUB: undefined };
+  near(calculateMultiItemProfit(1, trial, feeTestChannel, commission).totalProfit, result.netProfit);
+  const two = calculateMultiItemProfit(2, trial, feeTestChannel, commission);
+  const twoBaseline = calculateMultiItemProfit(2, trial, { ...feeTestChannel, logisticsMode: "thirdParty" }, commission);
+  const twoTransportPerItem = calculateShippingCost(small, parseBillingWeight(small, trial.length, trial.width, trial.height, trial.weight).billingWeight * 2) / 2;
+  const twoQuote = calculatePriceQuote(trial, commission, small, { itemCount: 2, transportPerItem: twoTransportPerItem });
+  const twoBaseQuote = calculatePriceQuote(trial, commission, { ...small, logisticsMode: "thirdParty" }, { itemCount: 2, transportPerItem: twoTransportPerItem });
+  near(twoBaseline.totalProfit - two.totalProfit, calculateOglServiceFee(small, price * 2, 12) - 2 * (twoBaseQuote.costs.withdrawalFee - twoQuote.costs.withdrawalFee));
 }
 for (const purchaseCost of [1, 40, 100, 700, 2000]) {
   const trial = { ...input, purchaseCost };
@@ -146,13 +152,45 @@ assert.equal(taxAt(2000.1, { ...automatic, dutyMode: "manual" }).basis, "missing
 near(taxAt(2000.1).sellerDutyRMB, 0);
 near(taxAt(2000.1, { ...automatic, dutyPayer: "seller" }).sellerDutyRMB, 100.005);
 
+// 关税单独开关，VAT 仍以依法应付关税为税基。
+const dutyWithoutVat = taxAt(2200, { ...automatic, enabled: false, dutyEnabled: true, dutyPayer: "seller" });
+near(dutyWithoutVat.amount, 0);
+near(dutyWithoutVat.dutyRMB, 110);
+near(dutyWithoutVat.sellerDutyRMB, 110);
+const vatWithoutDutyDeduction = taxAt(2200, { ...automatic, dutyEnabled: false, dutyPayer: "seller" });
+near(vatWithoutDutyDeduction.amount, (2200 + 110) * 0.22);
+near(vatWithoutDutyDeduction.assessedDutyRMB, 110);
+near(vatWithoutDutyDeduction.dutyRMB, 0);
+near(vatWithoutDutyDeduction.sellerDutyRMB, 0);
+near(taxAt(2200, { ...automatic, enabled: false }).dutyRMB, 0); // 兼容旧的组合开关。
+near(taxAt(2200, { ...automatic, enabled: false, dutyEnabled: true, regime: "legacy" }, 35_000).dutyRMB, 80);
+
+// 报关参考汇率和回款汇率独立。固定卢布买家售价，风险缓冲不改变 €200 档位。
+const customsRates = { ...automatic, customsRubPerCny: 10 };
+const normalCustoms = { importVat: customsRates, exchangeRate: 12, quoteExchangeRate: 12, weight: 1000 };
+const stressedCustoms = { ...normalCustoms, exchangeRate: 15 };
+for (const price of [2399.99, 2400, 2400.01]) {
+  const normal = calculateImportVat(normalCustoms, price);
+  const stressed = calculateImportVat(stressedCustoms, price / 1.25);
+  assert.equal(normal.basis, price <= 2400 ? "gross" : "customs");
+  assert.equal(stressed.basis, normal.basis);
+  near(stressed.goodsValueEUR, normal.goodsValueEUR);
+  near(stressed.amount * 15, normal.amount * 12);
+  near(stressed.dutyRMB * 15, normal.dutyRMB * 12);
+}
+const declared = calculateImportVat({ ...normalCustoms, importVat: { ...customsRates, customsValueEUR: 250 } }, 1000);
+assert.equal(declared.valueSource, "declared");
+near(declared.goodsValueEUR, 250);
+near(declared.dutyRMB, 125);
+
 const autoOrder = { ...input, purchaseCost: 1700, targetPriceRMB: 2400, importVat: { ...automatic, dutyPayer: "seller" } };
 const buyerOrder = { ...autoOrder, importVat: { ...automatic, dutyPayer: "buyer" } };
 const sellerQuote = performFullCalculation(autoOrder, commission, undefined);
 const buyerQuote = performFullCalculation(buyerOrder, commission, undefined);
 near(sellerQuote.costs.importVat, buyerQuote.costs.importVat);
 near(sellerQuote.costs.importDuty, 120);
-near(buyerQuote.netProfit - sellerQuote.netProfit, 120);
+near(sellerQuote.settlement.platformDeductions - buyerQuote.settlement.platformDeductions, 120);
+near(buyerQuote.netProfit - sellerQuote.netProfit, 120 * (1 - 0.015));
 const autoReverse = reversePriceFromMargin(20, autoOrder, commission, undefined);
 assert.ok(!autoReverse.error && autoReverse.priceRMB > 2000, "应在 VAT 和卖家关税叠加后反推");
 assert.ok(performFullCalculation({ ...autoOrder, targetPriceRMB: autoReverse.priceRMB }, commission).profitMargin >= 20);
@@ -162,18 +200,21 @@ for (const channel of [small, { ...small, logisticsMode: "thirdParty" }]) {
   const trial = { ...input, targetPriceRMB: 2100, purchaseCost: 1320, importVat: oldPayment };
   const untaxed = performFullCalculation({ ...trial, importVat: { enabled: false } }, commission, channel);
   const taxed = performFullCalculation(trial, commission, channel);
-  near(taxed.costs.total - untaxed.costs.total, 484);
-  near(untaxed.netProfit - taxed.netProfit, 484);
+  near(taxed.settlement.platformDeductions - untaxed.settlement.platformDeductions, 484);
+  near(taxed.costs.total - untaxed.costs.total, 484 * (1 - 0.015));
+  near(untaxed.netProfit - taxed.netProfit, 484 * (1 - 0.015));
   near(taxed.costs.importVat, 484);
   near(taxed.roi, taxed.netProfit / taxed.costs.total * 100);
   const fixed = taxed.costs.purchase + taxed.costs.domesticShipping + taxed.costs.packaging + taxed.costs.internationalShipping + taxed.costs.returnCost;
-  near(calculateProfitCurve([2100], 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", channel, oldPayment)[0].profit, taxed.netProfit);
-  const stress = calculateExchangeRateStressTest(2100, 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", channel, oldPayment);
+  const platformFixed = taxed.costs.internationalShipping + taxed.settlement.platformReturnLoss;
+  near(calculateProfitCurve([2100], 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", channel, oldPayment, platformFixed)[0].profit, taxed.netProfit);
+  const stress = calculateExchangeRateStressTest(2100, 12, commission, 1.5, 5, fixed, 1, 3, 0, "RFBS", channel, oldPayment, platformFixed);
   near(stress.at5PercentDrop, performFullCalculation({ ...trial, exchangeRate: 12.6, targetPriceRMB: 2000 }, commission, channel).netProfit);
-  const bundle = { ...trial, targetPriceRMB: 1100 };
-  const twoTaxed = calculateMultiItemProfit(2, bundle, channel, commission);
-  const twoUntaxed = calculateMultiItemProfit(2, { ...bundle, importVat: { enabled: false } }, channel, commission);
-  near(twoUntaxed.totalProfit - twoTaxed.totalProfit, (2200 + 100) * 0.22);
+  const bundle = { ...trial, targetPriceRMB: 1100, multiItemParcel: { customsDutyRMB: 100 } };
+  const highValueChannel = { ...channel, minValue: undefined, maxValue: undefined, minValueRUB: undefined, maxValueRUB: undefined };
+  const twoTaxed = calculateMultiItemProfit(2, bundle, highValueChannel, commission);
+  const twoUntaxed = calculateMultiItemProfit(2, { ...bundle, importVat: { enabled: false } }, highValueChannel, commission);
+  near(twoUntaxed.totalProfit - twoTaxed.totalProfit, (2200 + 100) * 0.22 * (1 - 0.015));
   const solved = reversePriceFromMargin(20, trial, commission, channel);
   assert.ok(solved.priceRMB > 2000 && !solved.error, "反推售价应跨过 €200 并计税");
   const solvedResult = performFullCalculation({ ...trial, targetPriceRMB: solved.priceRMB }, commission, channel);

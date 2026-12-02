@@ -8,13 +8,17 @@ import type { ReactNode } from "react";
 
 const inter = Inter({ subsets: ["latin"] });
 
-// 同步应用已保存的偏好，避免浅色页面在水合前短暂闪现。
+// 同步应用已保存的偏好，避免浅色页面和盈亏口径在水合前短暂闪现。
 const initializeTheme = `(() => {
-  let saved;
-  try { saved = localStorage.getItem("ozon-theme"); } catch {}
+  let saved, palette;
+  try {
+    saved = localStorage.getItem("ozon-theme");
+    palette = localStorage.getItem("ozon-profit-palette");
+  } catch {}
   const mode = saved === "dark" || saved === "light" ? saved
     : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   document.documentElement.dataset.theme = mode;
+  document.documentElement.dataset.profitPalette = palette === "cn" ? "cn" : "intl";
 })();`;
 
 export const metadata: Metadata = {

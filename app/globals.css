@@ -4,64 +4,70 @@
 
 :root {
   color-scheme: light;
-  /* 工作台、卡片和文字 */
-  --background: 215 33% 95%;
-  --foreground: 217 45% 18%;
+  /* Direction B · Ozon 品牌现代电商风 */
+  --background: 220 43% 97%;
+  --foreground: 223 65% 15%;
   --card: 0 0% 100%;
   --card-foreground: var(--foreground);
   --popover: 0 0% 100%;
   --popover-foreground: var(--foreground);
 
-  /* 用同一主色表示操作、选择和焦点 */
-  --primary: 229 55% 46%;
+  /* Ozon 蓝主色 */
+  --primary: 219 100% 50%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 215 30% 97%;
+  --secondary: 223 50% 97%;
   --secondary-foreground: var(--foreground);
   --muted: var(--secondary);
-  --muted-foreground: 215 19% 39%;
-  --accent: 224 100% 96%;
-  --accent-foreground: var(--primary);
-  --destructive: 0 70% 45%;
+  --muted-foreground: 215 20% 42%;
+  --accent: 219 100% 95%;
+  --accent-foreground: 219 100% 42%;
+  --destructive: 0 72% 51%;
   --destructive-foreground: 0 0% 100%;
-  --border: 215 32% 89%;
-  --input: 215 25% 82%;
+  --border: 218 45% 89%;
+  --input: 215 24% 72%;
   --ring: var(--primary);
-  --radius: 0.5rem;
-  
-  /* Semantic colors for profit indicators */
-  --profit-positive: 142 71% 45%;
-  --profit-negative: 0 72% 50%;
+  --radius: 0.75rem;
+
+  /* 盈亏色彩口径（默认：盈利绿 / 亏损红） */
+  --profit-positive: 160 84% 39%;
+  --profit-negative: 0 72% 51%;
   --warning: 38 92% 50%;
 
-  --chart-grid: #e5e7eb;
+  --chart-grid: #e2e8f5;
   --chart-axis: #64748b;
-  --chart-line: #5b5cf6;
+  --chart-line: #005bff;
   --chart-reference: #94a3b8;
   --chart-tooltip: hsl(var(--popover));
 }
 
+:root[data-profit-palette="cn"] {
+  --profit-positive: 0 72% 51%;
+  --profit-negative: 160 84% 39%;
+}
+
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --background: 222 40% 9%;
-  --foreground: 218 42% 93%;
-  --card: 221 37% 15%;
-  --popover: 222 32% 19%;
-  --primary: 226 92% 77%;
-  --primary-foreground: 225 64% 13%;
-  --secondary: 221 32% 20%;
-  --muted-foreground: 218 28% 72%;
-  --accent: 229 38% 25%;
-  --destructive: 0 68% 41%;
-  --border: 220 26% 28%;
-  --input: 218 25% 43%;
-  --profit-positive: 145 65% 66%;
-  --profit-negative: 4 88% 75%;
+  --background: 221 49% 10%;
+  --foreground: 220 100% 97%;
+  --card: 221 49% 15%;
+  --popover: 221 44% 18%;
+  --primary: 217 91% 60%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 221 46% 19%;
+  --muted-foreground: 218 35% 71%;
+  --accent: 219 65% 24%;
+  --accent-foreground: 217 91% 75%;
+  --destructive: 0 70% 48%;
+  --border: 220 43% 26%;
+  --input: 220 38% 36%;
+  --profit-positive: 156 72% 56%;
+  --profit-negative: 0 84% 68%;
   --warning: 40 92% 68%;
 
-  --chart-grid: #394962;
-  --chart-axis: #aabbd6;
-  --chart-line: #a39bff;
-  --chart-reference: #8395b2;
+  --chart-grid: #293c61;
+  --chart-axis: #9eb3d6;
+  --chart-line: #60a5fa;
+  --chart-reference: #64748b;
 
   /* 兼容历史 Tailwind 类的浅底、边框和正文，包括悬停和透明度变体。 */
   --color-slate-50: #202d43;
@@ -179,7 +185,7 @@
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
-  --shadow-panel: 0 1px 2px rgb(25 41 66 / 5%);
+  --shadow-panel: 0 2px 10px rgb(13 27 62 / 6%);
   --radius-lg: var(--radius);
   --radius-md: calc(var(--radius) - 2px);
   --radius-sm: calc(var(--radius) - 4px);
@@ -254,6 +260,48 @@ body {
 
 .text-profit.negative {
   color: hsl(var(--profit-negative));
+}
+
+.text-profit-pos {
+  color: hsl(var(--profit-positive));
+}
+
+.text-profit-neg {
+  color: hsl(var(--profit-negative));
+}
+
+.bg-profit-pos-soft {
+  background-color: hsl(var(--profit-positive) / 0.12);
+  border-color: hsl(var(--profit-positive) / 0.35);
+  color: hsl(var(--profit-positive));
+}
+
+.bg-profit-neg-soft {
+  background-color: hsl(var(--profit-negative) / 0.12);
+  border-color: hsl(var(--profit-negative) / 0.35);
+  color: hsl(var(--profit-negative));
+}
+
+@layer components {
+  .seg-tray {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 0.625rem;
+    border: 1px solid hsl(var(--border));
+    background-color: hsl(var(--secondary));
+  }
+
+  :root[data-theme="dark"] .seg-tray {
+    background-color: hsl(221 46% 12%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .logistics-morph-transition {
+    transition-duration: 0ms !important;
+  }
 }
 
 /* ========================================

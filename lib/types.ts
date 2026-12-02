@@ -1,8 +1,11 @@
 import type { ValueLimitCurrency } from "./currency";
 import type { PricingSettings } from "./ozon-pricing";
 import type { ImportCustomsBreakdown, ImportVatSettings } from "./import-vat";
+import type { AfterSalesEstimate, AfterSalesSettings } from "./after-sales";
 import type { ExchangeRateMode, ExchangeRates } from "./exchange-rates";
 import type { OfficialRateOrigin } from "./official-rate-types";
+import type { ListingFeeSettings } from "./listing-fees";
+import type { CustomsExchangeRates } from "./customs-exchange-rates";
 
 export type FulfillmentMode = "RFBS" | "FBP";
 export type LogisticsMode = "thirdParty" | "OGL";
@@ -40,6 +43,7 @@ export interface ShippingChannel {
   sourceSheet?: string;
   rateImportFileName?: string;
   officialRateOrigin?: OfficialRateOrigin;
+  electronicFee?: "official" | "included" | "none" | { amountRUB: number };
   id: string;
   name: string;                    // 配送方式名称
   thirdParty: string;              // 第三方物流 (RETS, ZTO, GUOO, etc.)
@@ -86,6 +90,7 @@ export interface UnavailableShippingChannel extends ShippingChannel {
 // 输入参数
 export interface CalculationInput {
   logisticsMode?: LogisticsMode;
+  logisticsFeeOverrides?: Record<string, ShippingChannel["electronicFee"]>;
   // 商品参数
   primaryCategory: string;
   secondaryCategory: string;
@@ -102,10 +107,21 @@ export interface CalculationInput {
   purchaseCost: number; // RMB
   domesticShipping: number; // RMB
   packagingFee: number; // RMB
+  listingFees?: ListingFeeSettings & {
+    manualCommissionPercent?: number;
+    fbpHandlingRMB?: number;
+    fbpInboundRMB?: number;
+    fbpStorageRMB?: number;
+    fbpStorageDays?: number;
+    cpcCostPerOrderRMB?: number;
+    advertisingOrderSharePercent?: number;
+    cpaAttributedSharePercent?: number;
+  };
   
   // 退货参数
   returnRate: number; // 百分比
   returnHandling: 'destroy' | 'resell' | 'productOnly'; // 处理方式
+  afterSales?: AfterSalesSettings;
   
   // 广告参数
   cpaEnabled: boolean;
@@ -129,6 +145,7 @@ export interface CalculationInput {
   // 全局设置
   exchangeRate: number; // 计算使用的汇率：1 CNY = X RUB
   quoteExchangeRate?: number; // 原始报价汇率。回款模拟时仍用它核验人民币货值
+  customsReferenceRates?: CustomsExchangeRates;
   exchangeRateMode?: ExchangeRateMode;
   manualExchangeRates?: ExchangeRates;
   withdrawalFee: number; // 百分比
@@ -142,12 +159,14 @@ export interface CalculationInput {
   rivalCurrency?: 'RMB' | 'RUB'; // 竞品售价货币模式
   profitWarningThreshold?: number | null; // 利润率预警阈值
   multiItemCount: number; // 单单购买数量，默认1
+  multiItemParcel?: { length?: number; width?: number; height?: number; weight?: number; customsDutyRMB?: number };
   
   // 税务设置（⚠️ 暂未实现计算逻辑，仅预留字段）
   importVat?: ImportVatSettings; // Ozon Global 进口增值税场景
   taxEnabled: boolean; // 是否开启其他税务模拟
   vatRate: number; // 增值税率 (%)
   corporateTaxRate: number; // 企业所得税率 (%)
+  businessTaxRMB?: number; // 每件自填营业税费，填写时覆盖模拟国内 VAT
 }
 
 // 计算结果
@@ -163,6 +182,7 @@ export interface CalculationResult {
     purchase: number;
     domesticShipping: number;
     packaging: number;
+    fbpWarehouse?: number;
     internationalShipping: number;
     oglServiceFee?: number; // OGL物流平台电子服务费，人民币
     importVat?: number; // Ozon 代扣进口增值税，人民币
@@ -176,6 +196,18 @@ export interface CalculationResult {
     starPlanFee: number;
     ozonPremiumFee: number;
     total: number;
+  };
+
+  // 资金流向与平台结算回款拆解
+  settlement?: {
+    grossRevenue: number;
+    platformDeductions: number;
+    platformPayout: number;
+    withdrawalFee: number;
+    netPayout: number;
+    sellerSelfPaid: number;
+    platformReturnLoss: number;
+    domesticReturnLoss: number;
   };
 
   // 税务模拟（仅在 taxEnabled 开启时影响税后展示，不改变默认净利口径）
@@ -203,6 +235,7 @@ export interface CalculationResult {
   // 物流推荐
   recommendedShipping: ShippingChannel | null;
   importCustoms?: ImportCustomsBreakdown;
+  afterSales?: AfterSalesEstimate;
   shippingAlternatives: ShippingChannel[];
   
   // 警告和提示

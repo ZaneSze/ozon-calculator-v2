@@ -105,12 +105,12 @@ export function LogisticsCard({ channel, cost, billing, isSelected, onClick, inp
     <div 
       onClick={onClick}
       aria-pressed={isSelected}
-      className={`relative mb-1.5 cursor-pointer overflow-hidden rounded-lg border p-2.5 transition-colors ${
+      className={`relative mb-1.5 cursor-pointer overflow-hidden rounded-xl border-[1.5px] p-2.5 transition-all ${
         !isAvailable 
-          ? 'bg-secondary opacity-60 border-border' 
+          ? 'border-border bg-secondary opacity-60'
           : isSelected 
-            ? 'border-primary bg-accent ring-1 ring-inset ring-primary/45'
-            : 'border-border bg-card hover:border-primary/40'
+            ? 'border-2 border-primary bg-accent/60 shadow-sm'
+            : 'border-border bg-card hover:border-primary/50 hover:shadow-xs'
       }`}
     >
       {isSelected && (

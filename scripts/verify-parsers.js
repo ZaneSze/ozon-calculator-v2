@@ -1139,13 +1139,23 @@ assertApproxEqual(
 );
 assertApproxEqual(
   excessivePercentageFeeResult.costs.withdrawalFee,
-  90,
-  "full calculation withdrawal fee should cap percentage rate at 100%"
+  0,
+  "withdrawal fee should be zero when platform deductions exhaust platform payout"
 );
 assertApproxEqual(
   excessivePercentageFeeResult.costs.paymentFee,
   100,
   "full calculation payment fee should cap percentage rate at 100%"
+);
+const positivePayoutCappedWithdrawal = performFullCalculation(
+  { ...baseAdInput, cpaEnabled: false, withdrawalFee: 200, paymentFee: 0, cpcEnabled: false },
+  adCommission,
+  undefined
+);
+assertApproxEqual(
+  positivePayoutCappedWithdrawal.costs.withdrawalFee,
+  90,
+  "full calculation withdrawal fee should cap percentage rate at 100% of positive platform payout"
 );
 const negativeFeeResult = performFullCalculation(
   { ...baseAdInput, cpaEnabled: true, cpaRate: -20, withdrawalFee: -5, paymentFee: -3, cpcEnabled: false },
@@ -1349,21 +1359,26 @@ const multiItemCpcCost = calculateCpcCost(
   multiItemInput.targetPriceRMB
 );
 const multiItemRate = getCommissionRate(suggestionCommission, multiItemInput.targetPriceRMB * multiItemInput.exchangeRate, multiItemInput.fulfillmentMode);
-const multiItemM = calculateMarginalContribution(
-  multiItemRate,
-  multiItemInput.withdrawalFee,
-  multiItemInput.cpaEnabled ? multiItemInput.cpaRate : 0,
-  multiItemInput.paymentFee
-);
-const multiItemFixedCost =
-  multiItemInput.purchaseCost +
-  multiItemInput.domesticShipping +
-  multiItemInput.packagingFee +
-  multiItemShippingPerItem +
-  multiItemCpcCost +
-  multiItemReturnCost;
-const expectedMultiItemProfitPerItem = calculateNetProfit(multiItemInput.targetPriceRMB, multiItemM, multiItemFixedCost);
-assertApproxEqual(multiItemResult.profitPerItem, expectedMultiItemProfitPerItem, "multi-item profit should use shared shipping per item");
+const multiItemPlatformReturn = multiItemShippingPerItem * (multiItemInput.returnRate / 100);
+const multiItemDomesticReturn = multiItemReturnCost - multiItemPlatformReturn;
+const multiItemCommission = multiItemInput.targetPriceRMB * (multiItemRate / 100);
+const multiItemPaymentFee = multiItemInput.targetPriceRMB * (multiItemInput.paymentFee / 100);
+const multiItemPlatformPayout =
+  multiItemInput.targetPriceRMB -
+  multiItemCommission -
+  multiItemShippingPerItem -
+  multiItemPlatformReturn -
+  multiItemCpcCost -
+  multiItemPaymentFee;
+const multiItemWithdrawalFee = Math.max(0, multiItemPlatformPayout) * (multiItemInput.withdrawalFee / 100);
+const expectedMultiItemProfitPerItem =
+  multiItemPlatformPayout -
+  multiItemWithdrawalFee -
+  multiItemInput.purchaseCost -
+  multiItemInput.domesticShipping -
+  multiItemInput.packagingFee -
+  multiItemDomesticReturn;
+assertApproxEqual(multiItemResult.profitPerItem, expectedMultiItemProfitPerItem, "multi-item profit should use shared shipping per item and platform-payout withdrawal basis");
 assertApproxEqual(multiItemResult.totalProfit, expectedMultiItemProfitPerItem * multiItemCount, "multi-item total profit should equal per-item profit times count");
 
 const multiItemZeroCount = calculateMultiItemProfit(0, multiItemInput, baseSuggestionChannel, suggestionCommission);
@@ -1379,11 +1394,7 @@ const malformedMultiItem = calculateMultiItemProfit(
   { ...baseSuggestionChannel, fixFee: -5, varFeePerGram: -0.02 },
   suggestionCommission
 );
-assertDeepEqual(
-  Object.values(malformedMultiItem).map((value) => Number.isFinite(value)),
-  [true, true, true],
-  "malformed multi-item profit should not emit non-finite values"
-);
+assertEqual(malformedMultiItem.error, "多件装测算需要有效售价和汇率", "malformed multi-item inputs must not be quoted");
 
 const cappedTaxSimulation = calculateTaxSimulation(
   { ...baseSuggestionInput, targetPriceRMB: 100, purchaseCost: 40, domesticShipping: 10, packagingFee: 5, taxEnabled: true, vatRate: 150, corporateTaxRate: 200 },

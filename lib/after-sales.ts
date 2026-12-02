@@ -1,0 +1,167 @@
+import { calculateWhdResale, getWhdResaleIssue, type WhdResaleSettings } from "./whd-resale";
+
+export type AfterSalesHandling = "estimate" | "destroy" | "local-resale" | "manual";
+
+export interface AfterSalesCase {
+  rate?: number;
+  handling?: AfterSalesHandling;
+  localCostRMB?: number;
+  recoveryRMB?: number;
+  manualLossRMB?: number;
+  retainShipping?: boolean;
+  retainServiceFee?: boolean;
+  importVatRefundPercent?: number;
+  manualCostIncludesCpc?: boolean;
+  whdMode?: "itemized" | "net";
+  whd?: WhdResaleSettings;
+}
+
+export interface AfterSalesSettings {
+  mode: "overall" | "detailed";
+  overall?: AfterSalesCase;
+  overallScenarioRates?: Partial<Record<AfterSalesScenario, number>>;
+  cancelled?: AfterSalesCase;
+  refused?: AfterSalesCase;
+  returned?: AfterSalesCase;
+}
+
+export type AfterSalesScenario = "low" | "reference" | "high";
+export const AFTER_SALES_SCENARIOS = [
+  { id: "low", label: "低", rate: 5 },
+  { id: "reference", label: "基准", rate: 10 },
+  { id: "high", label: "高", rate: 20 },
+] as const;
+export const DEFAULT_AFTER_SALES: AfterSalesSettings = { mode: "overall", overall: { rate: 10, handling: "estimate" } };
+
+interface PriceLine { rate: number; fixed: number }
+interface LossInputs {
+  rubPerCny: number;
+  itemWeightGrams?: number;
+  productAndPacking: number;
+  shipping: number;
+  advertising: PriceLine;
+  importTax: PriceLine;
+  importVat?: PriceLine;
+  logisticsService: PriceLine;
+}
+
+const ZERO_LINE = { rate: 0, fixed: 0 };
+const numberOrZero = (value: number | undefined) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+const isAmount = (value?: number): value is number => value !== undefined && Number.isFinite(value) && value >= 0;
+
+export function getAfterSalesScenarioRates(settings: AfterSalesSettings) {
+  return AFTER_SALES_SCENARIOS.map(({ id, label, rate }) => {
+    const input = settings.overallScenarioRates?.[id];
+    return { id, label, rate: isAmount(input) && input < 100 ? input : rate };
+  });
+}
+
+export function isItemizedWhd(value?: AfterSalesCase) {
+  return value?.handling === "local-resale" && (value.whdMode === "itemized" || (value.whdMode === undefined && value.recoveryRMB === undefined));
+}
+
+type CaseId = "overall" | "cancelled" | "refused" | "returned";
+
+function cases(settings: AfterSalesSettings): { id: CaseId; label: string; value?: AfterSalesCase }[] {
+  return settings.mode === "overall"
+    ? [{ id: "overall", label: "总体售后", value: settings.overall }]
+    : [{ id: "cancelled", label: "发货前取消", value: { handling: "estimate", ...settings.cancelled } },
+      { id: "refused", label: "拒收／未取", value: settings.refused }, { id: "returned", label: "签收后退货", value: settings.returned }];
+}
+
+function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase): string | null {
+  if (!value?.handling) return `请选择${label}的测算方式。`;
+  if (id === "cancelled" && value.handling !== "estimate" && value.handling !== "manual") return "发货前取消应估算已发生费用或手填净损失。";
+  if (value.handling === "manual") {
+    return isAmount(value.manualLossRMB) ? null : `请填写${label}每单净损失，无损失时填 0。`;
+  }
+  if (value.localCostRMB !== undefined && !isAmount(value.localCostRMB)) return `${label}的额外费用不能为负。`;
+  if (id !== "cancelled" && value.importVatRefundPercent !== undefined
+    && (!isAmount(value.importVatRefundPercent) || value.importVatRefundPercent > 100)) return `${label}的进口 VAT 冲回比例须介于 0% 和 100%。`;
+  if (isItemizedWhd(value)) {
+    const issue = getWhdResaleIssue(value.whd);
+    if (issue) return `${label}的 WHD 二次销售：${issue}。`;
+  } else if (value.handling === "local-resale" && !Number.isFinite(value.recoveryRMB)) {
+    return `请填写${label}的 WHD 净回收额，无回收时填 0。`;
+  }
+  return null;
+}
+
+export function getAfterSalesIssue(settings?: AfterSalesSettings): string | null {
+  if (!settings) return null;
+  const selected = cases(settings);
+  if (selected.some(({ value }) => value?.rate !== undefined && !isAmount(value.rate))
+    || selected.reduce((sum, { value }) => sum + numberOrZero(value?.rate), 0) >= 100) {
+    return "售后比例合计须小于 100%，才有可用于定价的签收订单。";
+  }
+  for (const { id, label, value } of selected) {
+    if (!value || !numberOrZero(value.rate)) continue;
+    const issue = getCaseIssue(id, label, value);
+    if (issue) return issue;
+  }
+  return null;
+}
+
+/** 损失金额随候选售价变化。正算与反推共用同一个分段线性模型。 */
+export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInputs) {
+  let successShare = 1;
+  const loss: PriceLine = { rate: 0, fixed: 0 };
+  const whdResales: (NonNullable<ReturnType<typeof calculateWhdResale>> & { label: string })[] = [];
+  const caseLines: { id: CaseId; label: string; share: number; line: PriceLine }[] = [];
+  for (const { id, label, value } of cases(settings)) {
+    const share = numberOrZero(value?.rate) / 100;
+    if (!value?.handling || (share === 0 && (id !== "overall" || getCaseIssue(id, label, value)))) continue;
+    successShare -= share;
+    let line: PriceLine;
+    if (value.handling === "manual") {
+      const advertising = value.manualCostIncludesCpc === false ? costs.advertising : ZERO_LINE;
+      line = { rate: advertising.rate, fixed: numberOrZero(value.manualLossRMB) + advertising.fixed };
+    } else if (id === "cancelled") {
+      // 可继续销售的库存保留货值。这里只计已支出的广告费及手填的不可回收费用。
+      line = { rate: costs.advertising.rate, fixed: costs.advertising.fixed + numberOrZero(value.localCostRMB) };
+    } else {
+      const itemizedWhd = isItemizedWhd(value);
+      const whd = itemizedWhd ? calculateWhdResale(value.whd, costs.rubPerCny, costs.itemWeightGrams) : undefined;
+      if (whd && share > 0) whdResales.push({ label, ...whd });
+      const recovery = itemizedWhd
+        ? whd?.netRecoveryRMB ?? 0
+        : value.handling === "local-resale" && Number.isFinite(value.recoveryRMB) ? value.recoveryRMB! : 0;
+      const shipping = !itemizedWhd && value.retainShipping === false ? 0 : costs.shipping;
+      const service = value.retainServiceFee === false ? ZERO_LINE : costs.logisticsService;
+      const vat = costs.importVat ?? ZERO_LINE;
+      const refundShare = Math.min(100, numberOrZero(value.importVatRefundPercent)) / 100;
+      line = {
+        rate: costs.advertising.rate + costs.importTax.rate + service.rate - vat.rate * refundShare,
+        fixed: costs.productAndPacking + numberOrZero(value.localCostRMB) - recovery + shipping
+          + costs.advertising.fixed + costs.importTax.fixed + service.fixed - vat.fixed * refundShare,
+      };
+    }
+    loss.rate += share * line.rate;
+    loss.fixed += share * line.fixed;
+    caseLines.push({ id, label, share, line });
+  }
+  return { successShare, loss, whdResales, caseLines };
+}
+
+export function estimateAfterSales(settings: AfterSalesSettings, costs: LossInputs, priceRMB: number, signedProfit: number) {
+  const { successShare, loss, whdResales, caseLines } = afterSalesLossLine(settings, costs);
+  const expectedLoss = loss.rate * priceRMB + loss.fixed;
+  const expectedRevenue = priceRMB * successShare;
+  const netProfit = signedProfit * successShare - expectedLoss;
+  const caseLosses = caseLines.map(({ id, label, share, line }) => {
+    const lossPerOrder = line.rate * priceRMB + line.fixed;
+    return { id, label, rate: share * 100, lossPerOrder, expectedLoss: share * lossPerOrder };
+  });
+  const overallLoss = caseLosses.find(({ id }) => id === "overall")?.lossPerOrder;
+  const overallScenarios = overallLoss === undefined ? [] : getAfterSalesScenarioRates(settings).map((scenario) => {
+    const rate = scenario.rate / 100;
+    const expectedLoss = rate * overallLoss;
+    const netProfit = (1 - rate) * signedProfit - expectedLoss;
+    const expectedRevenue = (1 - rate) * priceRMB;
+    return { ...scenario, expectedLoss, netProfit, profitMargin: expectedRevenue > 0 ? netProfit / expectedRevenue * 100 : 0 };
+  });
+  return { expectedLoss, expectedRevenue, netProfit, profitMargin: expectedRevenue > 0 ? netProfit / expectedRevenue * 100 : 0, whdResales,
+    caseLosses, overallScenarios };
+}
+
+export type AfterSalesEstimate = ReturnType<typeof estimateAfterSales>;

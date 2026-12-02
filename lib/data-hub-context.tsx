@@ -30,6 +30,7 @@ import {
 } from "./commission-parsing";
 import { normalizeOzonRating, parseAlternativeShippingRows } from "./shipping-alternative-parsing";
 import { getLogisticsMode, isOglSheet, parseOglRows, mergeShippingImport } from "./ogl";
+import { usesBackendShippingValue } from "./listing-fees";
 import { DEFAULT_OGL_DATA } from "./ogl-default-data";
 import { isSkippableShippingRow, selectShippingSheets } from "./shipping-workbook";
 import { parseEuropeanNumber } from "./number-parsing";
@@ -226,7 +227,8 @@ interface DataHubContextType {
     hasBattery?: boolean,
     hasLiquid?: boolean,
     designatedProvider?: string,
-    logisticsMode?: "thirdParty" | "OGL"
+    logisticsMode?: "thirdParty" | "OGL",
+    backendParcelValueRMB?: number
   ) => { available: ShippingChannel[]; unavailable: UnavailableShippingChannel[] };
 }
 
@@ -1086,7 +1088,8 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
       hasBattery: boolean = false, // 🔹 是否带电
       hasLiquid: boolean = false, // 🔹 是否带液体
       designatedProvider: string = "", // 指定物流商过滤
-      logisticsMode: "thirdParty" | "OGL" = "thirdParty"
+      logisticsMode: "thirdParty" | "OGL" = "thirdParty",
+      backendParcelValueRMB?: number
     ) => {
       const priceRUB = cnyToRub(priceRMB, rubPerCny);
       
@@ -1113,7 +1116,9 @@ export function DataHubProvider({ children }: { children: React.ReactNode }) {
         // ========== 六维绝对拦截引擎（读取 interceptionConfig 判断是否启用） ==========
         
         // 维度一：货值拦截 (Value Limit)
-        const valueInterceptions = evaluateValueInterceptions(priceRMB, priceRUB, channel, valueLimitCurrency);
+        const cargoValueRMB = backendParcelValueRMB && usesBackendShippingValue(channel) ? backendParcelValueRMB : priceRMB;
+        const cargoValueRUB = cargoValueRMB === priceRMB ? priceRUB : cnyToRub(cargoValueRMB, rubPerCny);
+        const valueInterceptions = evaluateValueInterceptions(cargoValueRMB, cargoValueRUB, channel, valueLimitCurrency);
         valueInterceptions.forEach((reason) => {
           reasons.push(`❌ 货值不符: ${reason.details}`);
           interceptionReasons.push(reason);

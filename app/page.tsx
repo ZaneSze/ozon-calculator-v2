@@ -6,32 +6,38 @@ import { InputPanel } from "@/components/input-panel";
 import { Dashboard } from "@/components/dashboard";
 import { PRICING_RECOMMENDATION_ID } from "@/components/pricing-recommendation-panel";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { LogisticsCard } from "@/components/logistics-card";
+import { ProfitPaletteToggle, useProfitPalette } from "@/components/profit-palette-toggle";
+import { LogisticsQuickStrip } from "@/components/logistics-quick-strip";
+import { LogisticsSidePanel } from "@/components/logistics-side-panel";
+import { getProfitTextClass } from "@/lib/profit-color";
 import { useDataHub } from "@/lib/data-hub-context";
-import { RotateCcw, Truck, Upload, FileText, Settings, AlertCircle, Clock, Star, WalletCards, X, RefreshCw } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  BarChart3,
+  Calculator,
+  Database,
+  FileText,
+  Layers,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Truck,
+  Upload,
+  X,
+} from "lucide-react";
 import { ExchangeRateControl } from "@/components/exchange-rate-control";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { CalculationInput, ShippingChannel, CalculationResult, UnavailableShippingChannel } from "@/lib/types";
 import {
   performFullCalculation,
   calculatePriceQuote,
   calculateSettlementScenario,
   calculateMultiItemProfit,
+  getMultiItemParcel,
+  getPlanningCommission,
   getChargeableWeight,
   calculateSixTierPricing,
   calculateSuggestedPrice,
@@ -61,14 +67,22 @@ import { getLogisticsMode, OGL_SOURCE_URL, OGL_RATE_DATE } from "@/lib/ogl";
 import { getShippingValueRange } from "@/lib/shipping-eligibility";
 import { selectShippingSheets } from "@/lib/shipping-workbook";
 import { selectCommissionSheetName } from "@/lib/commission-parsing";
-import { calculateImportVat, importTaxPendingMessage, isImportTaxPending } from "@/lib/import-vat";
+import { calculateImportVat, importTaxPendingMessage, isImportTaxPending, resolveCustomsDutyEnabled } from "@/lib/import-vat";
 import { convertCurrency, positiveRate, type ExchangeRateMode, type ExchangeRates } from "@/lib/exchange-rates";
 import { useExchangeQuote } from "@/lib/use-exchange-quote";
 import { OFFICIAL_RATE_KINDS, OFFICIAL_RATE_LABELS, type OfficialRateKind, type OfficialRateOrigin } from "@/lib/official-rate-types";
 import { calculatePricingRecommendations } from "@/lib/pricing-recommendations";
+import { DEFAULT_AFTER_SALES, getAfterSalesIssue } from "@/lib/after-sales";
+import { calculateListingElectronicFee, usesBackendShippingValue } from "@/lib/listing-fees";
+import { CUSTOMS_EXCHANGE_RATE_PATH, parseCustomsExchangeRates, type CustomsExchangeRates } from "@/lib/customs-exchange-rates";
 
 function normalizePricingTarget(value: number | undefined) {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(-99, Math.min(99, value)) : 20;
+}
+
+function withElectronicFee(channel: ShippingChannel, overrides: CalculationInput["logisticsFeeOverrides"]): ShippingChannel {
+  const fee = overrides?.[channel.id];
+  return fee === undefined ? channel : { ...channel, electronicFee: fee };
 }
 
 // 默认输入：售价为 RMB（1500 RUB ÷ 12 = 125 RMB）
@@ -89,6 +103,7 @@ const DEFAULT_INPUT: CalculationInput = {
   packagingFee: 2,
   returnRate: 5,
   returnHandling: "destroy",
+  afterSales: DEFAULT_AFTER_SALES,
   cpaEnabled: false,
   cpaRate: 5,
   cpcEnabled: false,
@@ -111,7 +126,7 @@ const DEFAULT_INPUT: CalculationInput = {
   rivalPrice: 0, // 竞品售价
   rivalCurrency: 'RMB' as const, // 竞品售价货币模式
   multiItemCount: 1, // 单单购买数量
-  importVat: { enabled: true, valueBand: "auto" },
+  importVat: { enabled: true, dutyEnabled: true, regime: "planned2027", valueBand: "auto" },
   taxEnabled: false, // 税务核算默认关闭
   vatRate: 13, // 增值税率 13%
   corporateTaxRate: 25, // 企业所得税率 25%
@@ -214,10 +229,7 @@ function downloadCsv(filename: string, headers: string[], rows: Array<Array<stri
 }
 
 function getFinanceTextClass(value: number | undefined | null): string {
-  if (value === undefined || value === null || Number.isNaN(value)) {
-    return "text-slate-700";
-  }
-  return value >= 0 ? "text-red-700" : "text-emerald-700";
+  return getProfitTextClass(value);
 }
 
 async function readTabularFileAsCsv(file: File, type?: "commission" | "shipping" | "batch"): Promise<{ csvContent: string; sheetName?: string }> {
@@ -254,96 +266,15 @@ interface TopAlertItem {
 }
 
 const topAlertClassBySeverity: Record<TopAlertSeverity, string> = {
-  danger: "border-red-300 bg-red-50 text-red-800",
-  warning: "border-amber-300 bg-amber-50 text-amber-800",
-  info: "border-indigo-200 bg-indigo-50 text-indigo-700",
-  success: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  danger: "border-red-300 bg-red-50 text-red-800 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-200",
+  warning: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200",
+  info: "border-primary/25 bg-accent text-primary",
+  success: "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200",
 };
 
-function TopAlertBadge({
-  item,
-  onDismiss,
-  duplicate = false,
-  marquee = false,
-}: {
-  item: TopAlertItem;
-  onDismiss: (id: string) => void;
-  duplicate?: boolean;
-  marquee?: boolean;
-}) {
-  return (
-    <div className={`inline-flex h-7 flex-shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold shadow-sm ${marquee ? "max-w-none" : "max-w-[520px]"} ${duplicate ? "pointer-events-none" : ""} ${topAlertClassBySeverity[item.severity]}`}>
-      <span className={`min-w-0 whitespace-nowrap ${marquee ? "" : "truncate"}`}>{item.label}</span>
-      {!duplicate && item.detail}
-      {!duplicate && item.action}
-      <button
-        type="button"
-        aria-label="清除此提示"
-        tabIndex={duplicate ? -1 : 0}
-        onPointerDown={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          if (duplicate) return;
-          onDismiss(item.id);
-        }}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          if (duplicate) return;
-          onDismiss(item.id);
-        }}
-        className="ml-0.5 inline-flex h-4 w-4 flex-shrink-0 items-center justify-center rounded text-current opacity-55 hover:bg-white/60 hover:opacity-100"
-      >
-        <X className="h-3 w-3" />
-      </button>
-    </div>
-  );
-}
-
-function TopAlertBar({ items, onDismiss }: { items: TopAlertItem[]; onDismiss: (id: string) => void }) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [availableWidth, setAvailableWidth] = useState(0);
-
-  useEffect(() => {
-    const element = containerRef.current;
-    if (!element) return;
-    const updateWidth = () => setAvailableWidth(element.clientWidth);
-    updateWidth();
-    const resizeObserver = new ResizeObserver(updateWidth);
-    resizeObserver.observe(element);
-    return () => resizeObserver.disconnect();
-  }, []);
-
-  if (items.length === 0) return null;
-
-  const totalTextLength = items.reduce((sum, item) => sum + item.plainText.length, 0);
-  const estimatedContentWidth = totalTextLength * 7 + items.length * 78;
-  const useMarquee = items.length > 4 || totalTextLength > 72 || (availableWidth > 0 && estimatedContentWidth > availableWidth);
-  const renderedItems = items.map((item) => <TopAlertBadge key={item.id} item={item} onDismiss={onDismiss} marquee={useMarquee} />);
-
-  if (!useMarquee) {
-    return (
-      <div ref={containerRef} className="flex min-w-0 flex-1 flex-wrap items-center justify-center gap-2 overflow-hidden">
-        {renderedItems}
-      </div>
-    );
-  }
-
-  return (
-    <div ref={containerRef} className="top-alert-marquee group min-w-0 flex-1 overflow-hidden rounded-md border border-slate-200 bg-white/70 px-1.5 py-1 focus-within:[--alert-marquee-state:paused] hover:[--alert-marquee-state:paused]">
-      <div className="top-alert-marquee-track flex w-max items-center gap-2 [animation-play-state:var(--alert-marquee-state,running)]">
-        {renderedItems}
-        <div aria-hidden="true" className="flex items-center gap-2 pl-2">
-          {items.map((item) => <TopAlertBadge key={`${item.id}-copy`} item={item} onDismiss={onDismiss} duplicate marquee />)}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function getRiskLevel(result: CalculationResult | null, availableCount: number, hasVolumetric: boolean): "低" | "中" | "高" {
-  if (!result || availableCount === 0 || result.netProfit < 0 || result.adRiskControl?.isOverBudget) return "高";
-  if (hasVolumetric || result.profitMargin < 10 || result.warnings.length > 0) return "中";
+  if (!result || availableCount === 0 || (result.afterSales?.netProfit ?? result.netProfit) < 0 || result.adRiskControl?.isOverBudget) return "高";
+  if (hasVolumetric || (result.afterSales?.profitMargin ?? result.profitMargin) < 10 || result.warnings.length > 0) return "中";
   return "低";
 }
 
@@ -399,6 +330,21 @@ export default function Home() {
   const [storedInput, setInput] = useState<CalculationInput>(DEFAULT_INPUT);
   const [inputRestored, setInputRestored] = useState(false);
   const [exchangeRatesOpen, setExchangeRatesOpen] = useState(false);
+  const [customsReferenceRates, setCustomsReferenceRates] = useState<CustomsExchangeRates>();
+  useEffect(() => {
+    if (!inputRestored) return;
+    const controller = new AbortController();
+    const refresh = async () => {
+      try {
+        const response = await fetch(CUSTOMS_EXCHANGE_RATE_PATH, { signal: controller.signal });
+        const reference = response.ok ? parseCustomsExchangeRates(await response.json()) : undefined;
+        if (reference && !controller.signal.aborted) setCustomsReferenceRates(reference);
+      } catch { /* 无央行参考值时沿用报价估算，保留手填。 */ }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 15 * 60_000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [inputRestored]);
   const exchangeRateMode = storedInput.exchangeRateMode ?? "auto";
   const exchangeQuote = useExchangeQuote(inputRestored && exchangeRateMode === "auto");
   const savedRates = useMemo<ExchangeRates>(() => ({
@@ -413,7 +359,8 @@ export default function Home() {
     ...storedInput,
     exchangeRate: activeRates.rubPerCny,
     importVat: activeImportVat,
-  }), [storedInput, activeRates, activeImportVat]);
+    customsReferenceRates,
+  }), [storedInput, activeRates, activeImportVat, customsReferenceRates]);
   const changeExchangeRateMode = (mode: ExchangeRateMode) => {
     setInput((prev) => ({
       ...prev,
@@ -428,11 +375,14 @@ export default function Home() {
   const [showAllAvailable, setShowAllAvailable] = useState(false); // 🔹 显示全部可用渠道
   const [showAllUnavailable, setShowAllUnavailable] = useState(false); // 🔹 显示全部不可用渠道
   const [sortMode, setSortMode] = useState<'cost' | 'time' | 'rating'>('cost'); // 🔹 推荐物流排序模式
-  const [dataManagementOpen, setDataManagementOpen] = useState(false); // 🔹 数据管理抽屉状态
+  const [activeWorkspace, setActiveWorkspace] = useState<"single" | "batch" | "data">("single");
+  const [singleSubTab, setSingleSubTab] = useState<"overview" | "charts">("overview");
+  const [logisticsPanelOpen, setLogisticsPanelOpen] = useState(false);
+  const [logisticsPanelRestored, setLogisticsPanelRestored] = useState(false);
+  const [profitPalette, setProfitPalette] = useProfitPalette();
   const [syncingOfficialRates, setSyncingOfficialRates] = useState(false);
   const [officialRateStatus, setOfficialRateStatus] = useState<Partial<Record<OfficialRateKind, { ok: boolean; message: string }>>>({});
   const officialSyncRunning = useRef(false);
-  const dataManagementRef = useRef<HTMLDivElement>(null);
   const [commissionFileName, setCommissionFileName] = useState<string>("");
   const [shippingFileName, setShippingFileName] = useState<string>("");
   
@@ -451,46 +401,33 @@ export default function Home() {
   // 🔹 致命错误诊断面板
   const [showDiagnostic, setShowDiagnostic] = useState(false);
   
-  // 🔹 诊断通栏折叠状态（持久化）
-  const [diagnosticBarCollapsed, setDiagnosticBarCollapsed] = useState(false);
   useEffect(() => {
     try {
-      const saved = localStorage.getItem("diagnostic-bar-collapsed");
-      if (saved === "true") setDiagnosticBarCollapsed(true);
+      const saved = localStorage.getItem("ozon-logistics-panel-open");
+      if (saved === "true") setLogisticsPanelOpen(true);
     } catch { /* 忽略 */ }
+    setLogisticsPanelRestored(true);
   }, []);
   useEffect(() => {
-    localStorage.setItem("diagnostic-bar-collapsed", String(diagnosticBarCollapsed));
-  }, [diagnosticBarCollapsed]);
+    if (!logisticsPanelRestored) return;
+    try {
+      localStorage.setItem("ozon-logistics-panel-open", String(logisticsPanelOpen));
+    } catch { /* 忽略 */ }
+  }, [logisticsPanelOpen, logisticsPanelRestored]);
   
-  // 🔹 ESC 键关闭诊断面板
+  // 🔹 ESC 键关闭诊断面板 / 移动端物流抽屉
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && showDiagnostic) {
         setShowDiagnostic(false);
       }
-      if (e.key === 'Escape' && dataManagementOpen) {
-        setDataManagementOpen(false);
+      if (e.key === 'Escape' && logisticsPanelOpen && window.innerWidth < 1280) {
+        setLogisticsPanelOpen(false);
       }
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [showDiagnostic, dataManagementOpen]);
-
-  useEffect(() => {
-    if (!dataManagementOpen) return;
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node && dataManagementRef.current?.contains(target)) {
-        return;
-      }
-      setDataManagementOpen(false);
-    };
-
-    document.addEventListener("pointerdown", handlePointerDown);
-    return () => document.removeEventListener("pointerdown", handlePointerDown);
-  }, [dataManagementOpen]);
+  }, [showDiagnostic, logisticsPanelOpen]);
   
   // 🔹 渠道收藏夹
   const [favoriteChannels, setFavoriteChannels] = useState<string[]>([]);
@@ -544,6 +481,7 @@ export default function Home() {
         setInput({
           ...DEFAULT_INPUT,
           ...parsedData,
+          afterSales: parsedData.afterSales,
           exchangeRateMode: parsedData.exchangeRateMode === "manual" ? "manual" : "auto",
           manualExchangeRates: {
             rubPerCny: positiveRate(parsedData.manualExchangeRates?.rubPerCny ?? parsedData.exchangeRate) ?? DEFAULT_INPUT.exchangeRate,
@@ -611,8 +549,8 @@ export default function Home() {
 
   // 获取当前类目的佣金配置
   const commission = useMemo(
-    () => getCommissionByCategory(input.primaryCategory, input.secondaryCategory, input.tertiaryCategory),
-    [input.primaryCategory, input.secondaryCategory, input.tertiaryCategory, getCommissionByCategory]
+    () => getPlanningCommission(input, getCommissionByCategory(input.primaryCategory, input.secondaryCategory, input.tertiaryCategory)),
+    [input, getCommissionByCategory]
   );
 
   // 🔹 计算风险调整口径：前台 RUB 价格不变，回款汇率按安全缓冲恶化。
@@ -646,12 +584,13 @@ export default function Home() {
     getLogisticsMode(channel) === (input.logisticsMode || "thirdParty")
       && (!providers.length || providers.includes(channel.thirdParty))
       && (!isFavoritesFilter || favoriteChannels.includes(channel.id))
-  ), [favoriteChannels, input.logisticsMode, isFavoritesFilter, providers, shippingData]);
+  ).map((channel) => withElectronicFee(channel, input.logisticsFeeOverrides)),
+  [favoriteChannels, input.logisticsMode, input.logisticsFeeOverrides, isFavoritesFilter, providers, shippingData]);
   
   const baseShippingChannels = useMemo(() => {
     // 转换为逗号分隔的字符串（空表示全部）
     const providerStr = providers.length > 0 ? providers.join(",") : "";
-    return getShippingChannels(
+    const eligible = getShippingChannels(
       input.length,
       input.width,
       input.height,
@@ -662,9 +601,14 @@ export default function Home() {
       input.hasBattery, // 🔹 传入是否带电
       input.hasLiquid, // 🔹 传入是否带液体
       providerStr,
-      input.logisticsMode || "thirdParty"
+      input.logisticsMode || "thirdParty",
+      input.listingFees?.backendPriceRMB,
     );
-  }, [input.length, input.width, input.height, input.weight, input.targetPriceRMB, input.exchangeRate, input.valueLimitCurrency, input.hasBattery, input.hasLiquid, input.logisticsMode, providers, getShippingChannels]);
+    return {
+      available: eligible.available.map((channel) => withElectronicFee(channel, input.logisticsFeeOverrides)),
+      unavailable: eligible.unavailable.map((channel) => ({ ...channel, electronicFee: input.logisticsFeeOverrides?.[channel.id] ?? channel.electronicFee })),
+    };
+  }, [input.length, input.width, input.height, input.weight, input.targetPriceRMB, input.exchangeRate, input.valueLimitCurrency, input.hasBattery, input.hasLiquid, input.logisticsMode, input.listingFees?.backendPriceRMB, input.logisticsFeeOverrides, providers, getShippingChannels]);
   
   // 🔹 应用收藏夹筛选
   const shippingChannels = useMemo(() => {
@@ -686,8 +630,11 @@ export default function Home() {
     switch (sortMode) {
       case "cost":
         sorted.sort((a, b) => {
-          const costA = calculateShippingCost(a, input.weight, input.length, input.width, input.height, input.weight);
-          const costB = calculateShippingCost(b, input.weight, input.length, input.width, input.height, input.weight);
+          const backendRub = cnyToRub(input.listingFees?.backendPriceRMB ?? input.targetPriceRMB, input.exchangeRate);
+          const costA = calculateShippingCost(a, input.weight, input.length, input.width, input.height, input.weight)
+            + calculateListingElectronicFee(a, backendRub, effectiveRubPerCny);
+          const costB = calculateShippingCost(b, input.weight, input.length, input.width, input.height, input.weight)
+            + calculateListingElectronicFee(b, backendRub, effectiveRubPerCny);
           return costA - costB;
         });
         break;
@@ -699,7 +646,7 @@ export default function Home() {
         break;
     }
     return sorted[0] || null;
-  }, [input.height, input.length, input.weight, input.width, sortMode]);
+  }, [input.height, input.length, input.weight, input.width, input.listingFees?.backendPriceRMB, input.targetPriceRMB, input.exchangeRate, effectiveRubPerCny, sortMode]);
 
   useEffect(() => {
     if (!selectedChannelId) return;
@@ -733,6 +680,10 @@ export default function Home() {
     () => performFullCalculation(effectiveInput, commission, selectedChannel),
     [effectiveInput, commission, selectedChannel]
   );
+  const planningProfit = result.afterSales?.netProfit ?? result.netProfit;
+  const planningMargin = result.afterSales?.profitMargin ?? result.profitMargin;
+  const planningCost = result.afterSales ? result.afterSales.expectedRevenue - planningProfit : result.costs.total;
+  const planningRoi = planningCost > 0 ? planningProfit / planningCost * 100 : 0;
   
   const recommendationChannels = useMemo(() => {
     // 尺寸、重量和禁运条件保持不变，只纳入当前可发或仅因货值被拦截的渠道。
@@ -743,21 +694,25 @@ export default function Home() {
     return [...baseShippingChannels.available, ...blockedByValue].filter(({ id }) => visibleIds.has(id));
   }, [baseShippingChannels, pricingChannels]);
   const targetMargin = lockedMargin ?? normalizePricingTarget(input.pricingTargetMargin);
-  const recommendationIssue = !commission
+  const recommendationIssue = getAfterSalesIssue(input.afterSales) ?? (!commission
     ? "请先选定已匹配佣金的类目。"
     : [input.length, input.width, input.height, input.weight].some((value) => !positiveRate(value))
       ? "请先填写包装尺寸和实重。"
       : recommendationChannels.length === 0
         ? "在当前物流类型和筛选范围内，没有符合重量、尺寸及商品属性的渠道。"
-        : null;
+        : null);
   const pricingRecommendations = useMemo(() => commission && !recommendationIssue
     ? calculatePricingRecommendations(input, commission, recommendationChannels, targetMargin, selectedChannel?.id)
     : null, [commission, input, recommendationChannels, recommendationIssue, selectedChannel?.id, targetMargin]);
 
   const openPricingRecommendations = useCallback(() => {
-    const panel = document.getElementById(PRICING_RECOMMENDATION_ID);
-    panel?.focus({ preventScroll: true });
-    panel?.scrollIntoView({ block: "nearest" });
+    setActiveWorkspace("single");
+    setSingleSubTab("overview");
+    requestAnimationFrame(() => {
+      const panel = document.getElementById(PRICING_RECOMMENDATION_ID);
+      panel?.focus({ preventScroll: true });
+      panel?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
   }, []);
 
 
@@ -790,16 +745,17 @@ export default function Home() {
     const range = getShippingValueRange(selectedChannel, input.valueLimitCurrency);
     return prices.map((priceRMB) => {
       const priceRUB = cnyToRub(priceRMB, input.exchangeRate);
-      const cargoValue = range.currency === "RUB" ? priceRUB : priceRMB;
+      const backend = usesBackendShippingValue(selectedChannel) ? input.listingFees?.backendPriceRMB : undefined;
+      const cargoValue = range.currency === "RUB" ? (backend ? cnyToRub(backend, input.exchangeRate) : priceRUB) : backend ?? priceRMB;
       const canShip = (range.min === undefined || compareCurrencyAmount(cargoValue, range.min) >= 0)
         && (range.max === undefined || compareCurrencyAmount(cargoValue, range.max) <= 0);
       const quote = canShip ? calculatePriceQuote({
         ...effectiveInput,
         targetPriceRMB: getRiskAdjustedRevenueRMB(priceRMB, input.exchangeRateBuffer),
       }, commission, selectedChannel) : null;
-      return { priceRMB, priceRUB, profit: quote?.netProfit ?? null, commissionRate: quote?.commissionRate ?? null };
+      return { priceRMB, priceRUB, profit: quote?.afterSales?.netProfit ?? quote?.netProfit ?? null, commissionRate: quote?.commissionRate ?? null };
     });
-  }, [commission, effectiveInput, input.exchangeRate, input.exchangeRateBuffer, input.targetPriceRMB, input.valueLimitCurrency, selectedChannel]);
+  }, [commission, effectiveInput, input.exchangeRate, input.exchangeRateBuffer, input.listingFees?.backendPriceRMB, input.targetPriceRMB, input.valueLimitCurrency, selectedChannel]);
 
   const stressTest = useMemo(() => ({
     at5PercentDrop: calculateSettlementScenario(effectiveInput, commission, selectedChannel, effectiveRubPerCny * 1.05).profit,
@@ -810,15 +766,22 @@ export default function Home() {
   const multiItemProfit = useMemo(() => {
     const count = Math.floor(input.multiItemCount || 1);
     if (!commission || count < 2 || input.targetPriceRMB <= 0 || input.weight <= 0) return null;
-    const { length, width, height, weight, hasBattery, hasLiquid } = input;
-    const eligible = getShippingChannels(length, width, height, weight * count, input.targetPriceRMB * count,
-      input.exchangeRate, input.valueLimitCurrency, hasBattery, hasLiquid, providers.join(","), input.logisticsMode || "thirdParty").available;
-    const billable = (channel: ShippingChannel) => getChargeableWeight(length, width, height, weight, channel).chargeable * count;
+    const { length, width, height, weight } = getMultiItemParcel(input, count);
+    const backend = positiveRate(input.listingFees?.backendPriceRMB);
+    const eligible = getShippingChannels(length, width, height, weight, input.targetPriceRMB * count,
+      input.exchangeRate, input.valueLimitCurrency, input.hasBattery, input.hasLiquid, providers.join(","),
+      input.logisticsMode || "thirdParty", backend === undefined ? undefined : backend * count).available;
+    const billable = (channel: ShippingChannel) => getChargeableWeight(length, width, height, weight, channel).chargeable;
     const eligibleIds = new Set(pricingChannels.map(({ id }) => id));
-    const channels = eligible.filter((channel) => eligibleIds.has(channel.id) && (!(channel.maxWeight > 0) || billable(channel) <= channel.maxWeight));
-    const channel = channels.find(({ id }) => id === selectedChannel?.id)
-      ?? channels.sort((a, b) => calculateShippingCost(a, billable(a)) - calculateShippingCost(b, billable(b)))[0];
-    return channel ? { ...calculateMultiItemProfit(count, effectiveInput, channel, commission), channelName: channel.name } : null;
+    const channels = eligible.filter((channel) => eligibleIds.has(channel.id) && (!(channel.maxWeight > 0) || billable(channel) <= channel.maxWeight))
+      .map((channel) => withElectronicFee(channel, input.logisticsFeeOverrides));
+    const backendRub = cnyToRub((backend ?? input.targetPriceRMB) * count, input.exchangeRate);
+    const totalFee = (channel: ShippingChannel) => calculateShippingCost(channel, billable(channel))
+      + calculateListingElectronicFee(channel, backendRub, effectiveInput.exchangeRate);
+    const channel = channels.find(({ id }) => id === selectedChannel?.id) ?? channels.sort((a, b) => totalFee(a) - totalFee(b))[0];
+    if (!channel) return null;
+    const calculated = calculateMultiItemProfit(count, effectiveInput, channel, commission);
+    return "error" in calculated ? null : { ...calculated, channelName: channel.name };
   }, [commission, effectiveInput, getShippingChannels, input, pricingChannels, providers, selectedChannel]);
 
   const handleSelectChannel = useCallback((channel: ShippingChannel) => {
@@ -833,7 +796,8 @@ export default function Home() {
   const applyPricingOption = useCallback((priceRMB: number, channelId?: string) => {
     if (!positiveRate(priceRMB)) return;
     const options = getShippingChannels(input.length, input.width, input.height, input.weight, priceRMB,
-      input.exchangeRate, input.valueLimitCurrency, input.hasBattery, input.hasLiquid, providers.join(","), input.logisticsMode || "thirdParty");
+      input.exchangeRate, input.valueLimitCurrency, input.hasBattery, input.hasLiquid, providers.join(","),
+      input.logisticsMode || "thirdParty", input.listingFees?.backendPriceRMB);
     if (!channelId || !options.available.some((channel) => channel.id === channelId && (!isFavoritesFilter || favoriteChannels.includes(channel.id)))) {
       setUploadToast({ message: "这个售价已无法匹配推荐物流，请按更新后的方案选择。", type: "error" });
       return;
@@ -868,6 +832,7 @@ export default function Home() {
 
 
   const handleInputChange = useCallback((newInput: CalculationInput) => {
+    newInput = { ...newInput, customsReferenceRates: undefined };
     const prevCount = prevMultiItemCountRef.current;
     const newCount = newInput.multiItemCount;
     
@@ -1099,6 +1064,8 @@ export default function Home() {
         targetPriceRMB: getRiskAdjustedRevenueRMB(rawPrice ?? 0, baseInput.exchangeRateBuffer),
         exchangeRate: batchRubPerCny,
         quoteExchangeRate: rates.rubPerCny,
+        customsReferenceRates,
+        listingFees: { ...baseInput.listingFees, backendPriceRMB: row.listingFees?.backendPriceRMB },
         importVat: baseInput.importVat && {
           ...baseInput.importVat, rubPerEur: rates.rubPerEur,
           customsValueEUR: undefined, customsWeightGrams: undefined,
@@ -1106,12 +1073,13 @@ export default function Home() {
         valueLimitCurrency: row.valueLimitCurrency || baseInput.valueLimitCurrency,
         designatedProviders: baseInput.designatedProviders || [],
       };
-      const rowCommission = getCommissionByCategory(rowInput.primaryCategory, rowInput.secondaryCategory, rowInput.tertiaryCategory);
+      const rowCommission = getPlanningCommission(rowInput, getCommissionByCategory(rowInput.primaryCategory, rowInput.secondaryCategory, rowInput.tertiaryCategory));
       const priceError = row.targetPriceError || (!rawPrice ? (row.targetPrice?.currency === "EUR" ? "缺少欧元汇率，无法折算目标售价" : "缺少有效目标售价") : undefined);
       const weightError = !positiveRate(row.weight) ? "缺少有效的商品实重" : undefined;
       const taxError = importTaxPendingMessage(calculateImportVat(rowInput, rowInput.targetPriceRMB).basis);
       const commissionError = !rowCommission ? `未匹配佣金类目：${rowInput.primaryCategory || "空"} / ${rowInput.secondaryCategory || "空"}` : undefined;
-      if (priceError || weightError || taxError || !rowCommission) {
+      const afterSalesError = getAfterSalesIssue(rowInput.afterSales);
+      if (priceError || row.backendPriceError || weightError || taxError || afterSalesError || !rowCommission) {
         return {
           rowIndex: index + 2,
           sku: row.sku,
@@ -1120,7 +1088,7 @@ export default function Home() {
           selectedChannel: null,
           result: null,
           status: "failed",
-          errorReason: [priceError, weightError, taxError, commissionError].filter(Boolean).join("；"),
+          errorReason: [priceError, row.backendPriceError, weightError, taxError, afterSalesError, commissionError].filter(Boolean).join("；"),
           availableChannelCount: 0,
           unavailableChannelCount: 0,
           riskLevel: "高",
@@ -1142,9 +1110,15 @@ export default function Home() {
         rowInput.hasBattery,
         rowInput.hasLiquid,
         providerStr,
-        rowInput.logisticsMode || "thirdParty"
+        rowInput.logisticsMode || "thirdParty",
+        rowInput.listingFees?.backendPriceRMB,
       );
-      const selected = [...rowChannels.available].sort((a, b) => calculateShippingCost(a, rowInput.weight, rowInput.length, rowInput.width, rowInput.height, rowInput.weight) - calculateShippingCost(b, rowInput.weight, rowInput.length, rowInput.width, rowInput.height, rowInput.weight))[0] || null;
+      const backendRub = cnyToRub(rowInput.listingFees?.backendPriceRMB ?? rawPrice ?? 0, rates.rubPerCny);
+      const quoteShipping = (channel: ShippingChannel) =>
+        calculateShippingCost(channel, rowInput.weight, rowInput.length, rowInput.width, rowInput.height, rowInput.weight)
+        + calculateListingElectronicFee(channel, backendRub, batchRubPerCny);
+      const selected = rowChannels.available.map((channel) => withElectronicFee(channel, rowInput.logisticsFeeOverrides))
+        .sort((a, b) => quoteShipping(a) - quoteShipping(b))[0] || null;
       if (!selected) {
         const suggestedPrice = calculateSuggestedPrice(rowChannels.unavailable, batchRubPerCny, rowInput.valueLimitCurrency, rowInput, rowCommission, 20);
         const displaySuggestedPriceRMB = Math.ceil(suggestedPrice.suggestedPriceRMB * displayFactor * 100) / 100;
@@ -1175,16 +1149,18 @@ export default function Home() {
         selectedChannel: selected,
         result: calculation,
         status: "success",
-        netProfit: calculation.netProfit,
-        roi: calculation.roi,
-        profitMargin: calculation.profitMargin,
+        netProfit: calculation.afterSales?.netProfit ?? calculation.netProfit,
+        roi: calculation.afterSales && calculation.afterSales.expectedRevenue > calculation.afterSales.netProfit
+          ? calculation.afterSales.netProfit / (calculation.afterSales.expectedRevenue - calculation.afterSales.netProfit) * 100
+          : calculation.roi,
+        profitMargin: calculation.afterSales?.profitMargin ?? calculation.profitMargin,
         availableChannelCount: rowChannels.available.length,
         unavailableChannelCount: rowChannels.unavailable.length,
         riskLevel: getRiskLevel(calculation, rowChannels.available.length, hasVolumetric),
         hasVolumetric,
       };
     });
-  }, [getCommissionByCategory, getShippingChannels]);
+  }, [customsReferenceRates, getCommissionByCategory, getShippingChannels]);
 
   // 保留导入时的商品和费用参数，汇率变化时重新计算该批数据。
   const batchResults = useMemo(() => batchSource
@@ -1210,12 +1186,14 @@ export default function Home() {
       if (parsed.rows.length === 0) {
         const message = parseErrorText || "批量表没有可计算的数据行";
         setBatchError(message);
+        setActiveWorkspace("batch");
         setUploadToast({ message: `❌ 批量导入失败：${message.split("\n")[0]}`, type: "error" });
         return;
       }
 
       const nextResults = calculateBatchRows(parsed.rows, input, activeRates);
       setBatchSource({ rows: parsed.rows, input });
+      setActiveWorkspace("batch");
 
       const successCount = nextResults.filter((item) => item.status === "success").length;
       const failedCount = nextResults.length - successCount + parsed.errors.length;
@@ -1226,12 +1204,34 @@ export default function Home() {
     } catch (err) {
       const message = err instanceof Error ? err.message : "未知错误";
       setBatchError(message);
+      setActiveWorkspace("batch");
       setUploadToast({ message: `❌ 批量导入失败：${message}`, type: "error" });
     } finally {
       setIsBatchCalculating(false);
       e.target.value = "";
     }
   }, [activeRates, calculateBatchRows, input]);
+
+  const handleLoadBatchRowToSingle = useCallback((row: BatchResultItem) => {
+    const restoredPrice = row.displayTargetPriceRMB ?? row.input.targetPriceRMB;
+    setInput((prev) => ({
+      ...prev,
+      ...row.input,
+      targetPriceRMB: restoredPrice,
+      exchangeRate: prev.exchangeRate,
+      exchangeRateMode: prev.exchangeRateMode,
+      manualExchangeRates: prev.manualExchangeRates,
+      exchangeRateBuffer: prev.exchangeRateBuffer,
+      customsReferenceRates: undefined,
+    }));
+    setSelectedChannelId(row.selectedChannel?.id ?? null);
+    setActiveWorkspace("single");
+    setSingleSubTab("overview");
+    setUploadToast({
+      message: `✅ 已载入第 ${row.rowIndex} 行${row.sku ? ` (${row.sku})` : ""} 至单品精算`,
+      type: "success",
+    });
+  }, []);
 
   const handleClearBatchResults = useCallback(() => {
     setBatchSource(null);
@@ -1242,7 +1242,7 @@ export default function Home() {
     if (batchResults.length === 0) return;
     downloadCsv(
       `ozon_batch_results_${new Date().toISOString().slice(0, 10)}.csv`,
-      ["行号", "SKU", "状态", "一级类目", "二级类目", "售价RMB", "净利", "ROI", "利润率", "风险", "可用渠道", "计抛", "推荐物流", "失败/建议", "进口增值税RMB", "进口关税RMB", "卖家承担关税RMB", "计税提示"],
+      ["行号", "SKU", "状态", "一级类目", "二级类目", "售价RMB", "净利", "ROI", "利润率", "风险", "可用渠道", "计抛", "推荐物流", "失败/建议", "进口增值税RMB", "进口关税RMB", "卖家承担关税RMB", "计税提示", "正常签收净利RMB", "售后预留RMB", "后台最高价格RMB", "测算说明"],
       batchResults.map((item) => [
         item.rowIndex,
         item.sku || "",
@@ -1262,6 +1262,10 @@ export default function Home() {
         item.result?.importCustoms?.dutyRMB.toFixed(2),
         item.result?.costs.importDuty?.toFixed(2),
         item.result?.warnings.filter((warning) => warning.startsWith("进口税费待估")).join(" | "),
+        item.result?.netProfit.toFixed(2),
+        item.result?.afterSales?.expectedLoss.toFixed(2),
+        item.input.listingFees?.backendPriceRMB,
+        [item.result?.afterSales ? "净利及利润率含售后" : "按正常签收", ...item.result?.warnings ?? []].join(" | "),
       ])
     );
   }, [batchResults]);
@@ -1299,6 +1303,8 @@ export default function Home() {
         ["定价", "目标售价EUR", priceEUR?.toFixed(2), "按当前汇率折算"],
         ["汇率", "1 CNY 兑 RUB", activeRates.rubPerCny.toFixed(6), exchangeRateMode === "auto" ? "自动模式" : "手填"],
         ["汇率", "1 EUR 兑 RUB", activeRates.rubPerEur?.toFixed(6), exchangeRateMode === "auto" ? "自动模式" : "手填"],
+        ["汇率", "海关参考 EUR/RUB", input.importVat?.customsRubPerEur ?? customsReferenceRates?.rubPerEur ?? activeRates.rubPerEur,
+          input.importVat?.customsRubPerEur ? "手填海关汇率" : customsReferenceRates ? `俄罗斯央行 ${customsReferenceRates.effectiveDate}` : "按报价参考汇率估算"],
         ...(input.exchangeRateBuffer > 0 ? [
           ["汇率", "安全缓冲", `${input.exchangeRateBuffer}%`, "利润按风险回款口径计算"],
           ["汇率", "风险回款RMB", effectiveTargetPriceRMB.toFixed(2), "前台RUB不变，回款汇率恶化后的收入"],
@@ -1313,10 +1319,44 @@ export default function Home() {
           ["定价", "最高价格RUB", ozonPricing.highestPriceRUB, "按当前汇率折算"],
           ["定价", "划线价RUB", ozonPricing.strikePriceRUB, "按当前汇率折算"],
         ] : []),
-        ["结果", "净利润", result.netProfit.toFixed(2), [!selectedChannel ? "未计跨境运费" : "", taxPending ? "未计进口税费" : ""].filter(Boolean).join("；")],
+        ["定价", "实际用于计费的后台最高价格", input.listingFees?.backendPriceRMB ?? input.targetPriceRMB, input.listingFees?.backendPriceRMB ? "据手填最高价格" : "按目标售价估算"],
+        ["结果", "正常签收净利润", result.netProfit.toFixed(2), [!selectedChannel ? "未计跨境运费" : "", taxPending ? "未计进口税费" : ""].filter(Boolean).join("；")],
         ["结果", "ROI", result.roi.toFixed(1), "%"],
         ["结果", "利润率", result.profitMargin.toFixed(1), "%"],
+        ...(result.afterSales ? [
+          ["售后测算", "每笔下单预计净利", result.afterSales.netProfit.toFixed(2), "已计入售后发生概率"],
+          ["售后测算", "每笔下单预计成交回款", result.afterSales.expectedRevenue.toFixed(2), "售价按正常签收占比加权"],
+          ["售后测算", "售后调整后利润率", result.afterSales.profitMargin.toFixed(2), "%，定价参考"],
+          ...result.afterSales.caseLosses.map((entry) =>
+            ["售后测算", `${entry.label}每笔预计损失`, entry.lossPerOrder.toFixed(2), `${entry.rate.toFixed(2)}% × 单次损失，分摊 ¥${entry.expectedLoss.toFixed(2)}`]),
+          ...result.afterSales.overallScenarios.map((entry) =>
+            ["售后情景", `${entry.label}（${entry.rate}%）预计净利`, entry.netProfit.toFixed(2), `利润率 ${entry.profitMargin.toFixed(2)}%`]),
+          ...result.afterSales.whdResales.flatMap((resale) => [
+            [`WHD · ${resale.label}`, "预计成功再售率", resale.resaleRate, "%"],
+            ...(resale.resaleRate > 0 ? [
+              [`WHD · ${resale.label}`, "二次成交价", resale.salePriceRUB.toFixed(2), "RUB，含税"],
+              [`WHD · ${resale.label}`, "代缴 VAT", resale.vatRUB.toFixed(2), "RUB，含税成交价 × 22 ÷ 122"],
+              [`WHD · ${resale.label}`, "销售佣金", resale.commissionRUB.toFixed(2), "RUB"],
+              [`WHD · ${resale.label}`, "转售物流", resale.resaleLogisticsRUB.toFixed(2), "RUB"],
+              [`WHD · ${resale.label}`, "配送至取货点", resale.pickupRUB.toFixed(2), "RUB"],
+              [`WHD · ${resale.label}`, "售出时仓储费", resale.storageRUB.toFixed(2), "RUB"],
+              [`WHD · ${resale.label}`, "非标准商品处理", resale.nonstandardRUB.toFixed(2), "RUB"],
+            ] : []),
+            [`WHD · ${resale.label}`, "逆向入仓", resale.reverseLogisticsRUB.toFixed(2), "RUB，含收货及检查"],
+            [`WHD · ${resale.label}`, "未售出仓储及销毁", (resale.unsoldStorageRUB + resale.disposalRUB).toFixed(2), "RUB，未售出时适用"],
+            [`WHD · ${resale.label}`, "每件预计净回收", resale.netRecoveryRUB.toFixed(2), `RUB，折合 ¥${resale.netRecoveryRMB.toFixed(2)}`],
+          ]),
+        ] : []),
+        ...(result.settlement ? [
+          ["回款", "平台结算扣费", result.settlement.platformDeductions.toFixed(2), "佣金、线上物流、退单运费摊销、广告、支付及代扣进口税费"],
+          ["回款", "平台结算回款（提现前）", result.settlement.platformPayout.toFixed(2), "订单收入扣除平台结算扣费"],
+          ["回款", "退单运费摊销（平台扣）", result.settlement.platformReturnLoss.toFixed(2), "按退货率分摊不可退国际运费"],
+          ["回款", "国内退货货损", result.settlement.domesticReturnLoss.toFixed(2), "按退货率分摊国内采购与头程损失"],
+          ["回款", "提现手续费", result.settlement.withdrawalFee.toFixed(2), `按平台结算回款 × ${input.withdrawalFee}%`],
+          ["回款", "提现到手人民币", result.settlement.netPayout.toFixed(2), "平台结算回款扣除提现费"],
+        ] : []),
         ["成本", "总成本", result.costs.total.toFixed(2), ""],
+        ["成本", "FBP 仓库费用", result.costs.fbpWarehouse?.toFixed(2), "每件"],
         ["成本", "进口增值税", taxPending ? "" : importVat.amount.toFixed(2), importVatNote],
         ["成本", "卖家承担的进口关税", taxPending ? "" : importVat.sellerDutyRMB.toFixed(2), "计入卖家总成本"],
         ["税务", "应付进口关税", taxPending ? "" : importVat.dutyRMB.toFixed(2), input.importVat?.dutyPayer === "seller" ? "卖家承担" : "买家承担"],
@@ -1327,7 +1367,7 @@ export default function Home() {
         ["成本", "Ozon Premium", (result.costs.ozonPremiumFee || 0).toFixed(2), input.ozonPremiumEnabled ? `${input.ozonPremiumRate || 2.5}%` : "关闭"],
         ["物流", "选中渠道", selectedChannel ? `${selectedChannel.thirdParty}-${selectedChannel.name}` : "无", ""],
         ["物流", "类型", input.logisticsMode === "OGL" ? "官方OGL物流" : "第三方物流", ""],
-        ["物流", "OGL电子服务费", result.costs.oglServiceFee || 0, "RMB，已计入总成本"],
+        ["物流", "物流平台电子服务费", result.costs.oglServiceFee || 0, "RMB，已计入总成本"],
         ["物流", "计费重", formatWeightWithKg(result.chargeableWeight), "计算单位仍为 g"],
         ["风险", "警告", result.warnings.join(" | "), ""],
         ["建议", "首要建议", firstSuggestion, ""],
@@ -1453,7 +1493,7 @@ export default function Home() {
     ? { label: "数据缺失", className: "bg-slate-100 text-slate-700 border-slate-300" }
     : shippingChannels.available.length === 0
       ? { label: "不可发", className: "bg-red-100 text-red-700 border-red-300" }
-      : result.netProfit < 0 || result.adRiskControl?.isOverBudget
+      : planningProfit < 0 || result.adRiskControl?.isOverBudget
         ? { label: "高风险", className: "bg-red-100 text-red-700 border-red-300" }
         : result.warnings.length > 0 || result.isVolumetric
           ? { label: "有风险", className: "bg-amber-100 text-amber-700 border-amber-300" }
@@ -1519,7 +1559,9 @@ export default function Home() {
     if (!valueBlockedChannel) return null;
     const { currency, min: minValue, max: maxValue } = getShippingValueRange(valueBlockedChannel, input.valueLimitCurrency);
     const useRmbLimit = currency === "RMB";
-    const currentValue = useRmbLimit ? input.targetPriceRMB : cnyToRub(input.targetPriceRMB, input.exchangeRate);
+    const backendPrice = usesBackendShippingValue(valueBlockedChannel) ? input.listingFees?.backendPriceRMB : undefined;
+    const amount = backendPrice ?? input.targetPriceRMB;
+    const currentValue = useRmbLimit ? amount : cnyToRub(amount, input.exchangeRate);
     const unit = useRmbLimit ? "¥" : "₽";
     const isPriceTooHigh = maxValue !== undefined && compareCurrencyAmount(currentValue, maxValue) > 0;
     const isPriceTooLow = minValue !== undefined && compareCurrencyAmount(currentValue, minValue) < 0;
@@ -1583,10 +1625,10 @@ export default function Home() {
       plainText: `货值口径${input.valueLimitCurrency} 模式${input.fulfillmentMode || "RFBS"} 售价${cnyToRub(input.targetPriceRMB, input.exchangeRate).toFixed(0)}RUB 汇率${input.exchangeRate.toFixed(2)}`,
     });
 
-    if (input.importVat?.enabled && result.importCustoms) {
+    if ((input.importVat?.enabled || resolveCustomsDutyEnabled(input.importVat)) && result.importCustoms) {
       const vat = result.importCustoms;
       const label = {
-        off: "进口税费已关闭",
+        off: "进口关税试算 · VAT 已关闭",
         "before-start": vat.regime === "legacy" ? "旧规个人邮包 · 关税试算" : "早于新规购买或付款 · VAT未计",
         gross: `俄罗斯 VAT 22% · 新规试算（${vat.effectiveOn}）`,
         customs: "俄罗斯 VAT 22% · 计税基础含关税",
@@ -1696,12 +1738,12 @@ export default function Home() {
       });
     }
 
-    if (result.netProfit < 0) {
+    if (planningProfit < 0) {
       alerts.push({
         id: "negative-profit",
         severity: "danger",
-        label: `亏损: ¥${Math.abs(result.netProfit).toFixed(2)}`,
-        plainText: `亏损 ${Math.abs(result.netProfit).toFixed(2)} 元`,
+        label: `预计亏损 ¥${Math.abs(planningProfit).toFixed(2)}`,
+        plainText: `预计亏损 ${Math.abs(planningProfit).toFixed(2)} 元`,
       });
     }
 
@@ -1766,12 +1808,12 @@ export default function Home() {
       alerts.push({ id: "ad-over-budget", severity: "warning", label: "广告超支", plainText: "广告超支" });
     }
 
-    if (input.profitWarningThreshold !== null && input.profitWarningThreshold !== undefined && isProfitMarginBelowThreshold(result.profitMargin, input.profitWarningThreshold)) {
+    if (input.profitWarningThreshold !== null && input.profitWarningThreshold !== undefined && isProfitMarginBelowThreshold(planningMargin, input.profitWarningThreshold)) {
       alerts.push({
         id: "profit-threshold",
         severity: "danger",
-        label: `利润 ${result.profitMargin.toFixed(1)}% < 阈值 ${input.profitWarningThreshold}%`,
-        plainText: `利润 ${result.profitMargin.toFixed(1)}% 低于阈值 ${input.profitWarningThreshold}%`,
+        label: `利润 ${planningMargin.toFixed(1)}% < 阈值 ${input.profitWarningThreshold}%`,
+        plainText: `利润 ${planningMargin.toFixed(1)}% 低于阈值 ${input.profitWarningThreshold}%`,
       });
     }
 
@@ -1795,7 +1837,7 @@ export default function Home() {
       });
     }
 
-    if (alerts.length === 0 && !result.warnings.length && result.netProfit >= 0 && !selectedBillingInfo?.isVolumetric) {
+    if (alerts.length === 0 && !result.warnings.length && planningProfit >= 0 && !selectedBillingInfo?.isVolumetric) {
       alerts.push({ id: "all-good", severity: "success", label: "参数正常", plainText: "参数正常" });
     }
 
@@ -1824,9 +1866,9 @@ export default function Home() {
     pricingRecommendations,
     openPricingRecommendations,
     result.adRiskControl?.isOverBudget,
-    result.netProfit,
+    planningProfit,
     result.importCustoms,
-    result.profitMargin,
+    planningMargin,
     result.suggestions,
     result.warnings.length,
     selectedBillingInfo,
@@ -1928,136 +1970,71 @@ export default function Home() {
     [batchResults]
   );
 
+  const actionableAlerts = topAlerts.filter((item) => item.id !== "all-good");
+  const dangerOrWarnCount = actionableAlerts.filter(
+    (item) => item.severity === "danger" || item.severity === "warning"
+  ).length;
+  const hasBlockingCondition =
+    planningProfit < 0 || (shippingChannels.available.length === 0 && shippingData.length > 0);
+  const hasImportedOgl =
+    shippingData.some((channel) => getLogisticsMode(channel) === "OGL" && channel.rateImportFileName) ||
+    Boolean(importedDataMeta.shipping?.summary?.shippingModes?.includes("OGL"));
+  const jsonConfigInputRef = useRef<HTMLInputElement | null>(null);
+
   return (
     <div className="min-h-screen bg-background flex flex-col">
-      {/* 🔹 顶部控制台 - 极致扁平化 */}
-      <header className="sticky top-0 z-[100] w-full bg-card border-b border-border shadow-panel h-11">
-        {/* 外部容器 */}
-        <div className="relative mx-auto flex h-full w-full max-w-[1480px] items-center justify-between px-3">
-          {/* 左侧：品牌标题 */}
-          <div className="min-w-0 flex-shrink-0">
-            <div className="flex items-center gap-2" title="Ozon 跨境利润精算工作台">
-              <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-primary/20 bg-accent text-primary">
-                <WalletCards className="h-4 w-4" />
+      {/* 🔹 顶部导航栏 - Direction B 单行工作区切换 + 全局高频控制 */}
+      <header className="sticky top-0 z-[100] w-full border-b border-border bg-card/95 backdrop-blur shadow-panel">
+        <div className="mx-auto flex min-h-14 w-full max-w-[1520px] items-center justify-between gap-2 px-3">
+          {/* 左侧：品牌 + 3工作区切换 */}
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex shrink-0 items-center gap-2" title="Ozon 跨境利润精算工作台">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-primary/25 bg-accent text-primary shadow-xs">
+                <Calculator className="h-4 w-4" aria-hidden="true" />
               </span>
-              <span className="min-w-0 truncate text-xs font-bold tracking-normal text-foreground">
-                <span className="hidden sm:inline">Ozon 跨境利润精算工作台</span>
+              <span className="text-sm font-extrabold tracking-tight text-foreground">
+                <span className="hidden sm:inline">Ozon 精算工作台</span>
                 <span className="sm:hidden">Ozon 精算</span>
               </span>
             </div>
-          </div>
-          
-          {/* 右侧：功能聚合 - 扁平紧凑 */}
-          <div className="ml-auto flex min-w-0 items-center gap-2 overflow-hidden pr-1 sm:overflow-visible">
-            {/* 数据管理下拉菜单 */}
-            <div className="relative" ref={dataManagementRef}>
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      onClick={() => setDataManagementOpen((open) => !open)}
-                      className="flex h-7 items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
-                      aria-expanded={dataManagementOpen}
-                    >
-                      <Settings className="h-3 w-3" />
-                      <span>数据</span>
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent><p className="text-xs">数据管理</p></TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-              {/* 下拉内容 */}
-              {dataManagementOpen && (
-              <div className="fixed inset-x-2 top-11 z-50 mt-1 max-h-[calc(100dvh-3.5rem)] overflow-y-auto rounded-md border bg-card shadow-lg sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:w-72">
-                <div className="space-y-2 border-b px-3 py-2">
-                  <Button type="button" size="compact" disabled={syncingOfficialRates || mappingDialogOpen} onClick={syncOfficialRates} className="w-full gap-1.5">
-                    <RefreshCw className={`h-3.5 w-3.5 ${syncingOfficialRates ? "animate-spin" : ""}`} aria-hidden="true" />
-                    {syncingOfficialRates ? "正在获取官网费率…" : "获取最新费率"}
+
+            <nav aria-label="工作区切换" className="seg-tray hidden lg:inline-flex">
+              {([
+                { id: "single" as const, label: "单品精算", icon: Calculator },
+                { id: "batch" as const, label: "批量核算", icon: Layers, count: batchResults.length },
+                { id: "data" as const, label: "数据与费率中心", icon: Database },
+              ]).map((ws) => {
+                const Icon = ws.icon;
+                const active = activeWorkspace === ws.id;
+                return (
+                  <Button
+                    key={ws.id}
+                    type="button"
+                    variant="segmented"
+                    size="sm"
+                    data-active={active}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => setActiveWorkspace(ws.id)}
+                    className="gap-1.5"
+                  >
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{ws.label}</span>
+                    {typeof ws.count === "number" && ws.count > 0 && (
+                      <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold leading-none tabular-nums ${
+                        active ? "bg-primary text-primary-foreground" : "bg-card text-primary border border-primary/25"
+                      }`}>
+                        {ws.count}
+                      </span>
+                    )}
                   </Button>
-                  <div aria-live="polite" className="space-y-1 text-[11px]">
-                    {OFFICIAL_RATE_KINDS.map((kind) => {
-                      const status = officialRateStatus[kind];
-                      const origin = dataStatus.officialOrigins[kind];
-                      return (
-                        <div key={kind} className="flex flex-wrap items-baseline justify-between gap-x-2 text-muted-foreground">
-                          <span>{OFFICIAL_RATE_LABELS[kind]}</span>
-                          <span className={status?.ok === false ? "font-medium text-amber-800" : status?.ok ? "font-medium text-emerald-700" : ""}>
-                            {status ? (status.ok ? status.message : "未更新，沿用原有费率") : syncingOfficialRates ? "等待处理" : origin ? "已从官网同步" : "当前数据"}
-                          </span>
-                          {status?.ok === false && <span className="basis-full break-words">{status.message}</span>}
-                          {origin && <a href={origin.articleUrl} target="_blank" rel="noreferrer" className="basis-full text-primary underline underline-offset-2">
-                            官网来源 · 同步于 {new Date(origin.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
-                          </a>}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-                <div className="px-3 py-2 border-b text-xs font-medium text-slate-600">手动上传</div>
-                <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
-                  <Upload className="h-3 w-3 text-blue-600" />
-                  <span>导入佣金表</span>
-                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" disabled={syncingOfficialRates} onChange={handleCommissionFileUpload} />
-                </label>
-                <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
-                  <Truck className="h-3 w-3 text-green-600" />
-                  <span>导入物流表（第三方 / OGL）</span>
-                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" disabled={syncingOfficialRates} onChange={handleShippingFileUpload} />
-                </label>
-                <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
-                  <FileText className="h-3 w-3 text-purple-600" />
-                  <span>{isBatchCalculating ? "批量计算中..." : "导入批量计算表"}</span>
-                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={handleBatchFileUpload} disabled={isBatchCalculating} />
-                </label>
-                <button onClick={handleExportSingleReport} className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50">
-                  <FileText className="h-3 w-3 text-slate-600" />
-                  导出单品报告
-                </button>
-                <div className="px-3 py-2 border-t text-xs font-medium text-slate-600">数据状态</div>
-                <div className="px-3 py-2 text-[11px] text-slate-600 space-y-1 bg-slate-50">
-                  <div className="flex justify-between gap-3"><span>口径</span><b>{dataStatus.label}</b></div>
-                  <div className="flex justify-between gap-3"><span>佣金类目</span><b>{dataStatus.commissionCategories}</b></div>
-                  <div className="flex justify-between gap-3"><span>物流渠道</span><b>{dataStatus.shippingChannels}</b></div>
-                  <div className="flex justify-between gap-3"><span>货值覆盖</span><b>{dataStatus.valueCoverage}%</b></div>
-                  <div className="flex justify-between gap-3"><span>字段缺失</span><b>{dataStatus.missingLogisticsFields}</b></div>
-                  <div className="flex justify-between gap-3"><span>佣金导入</span><b>{dataStatus.commissionImportedAt ? new Date(dataStatus.commissionImportedAt).toLocaleString("zh-CN", { hour12: false }) : "无"}</b></div>
-                  <div className="flex justify-between gap-3"><span>物流导入</span><b>{dataStatus.shippingImportedAt ? new Date(dataStatus.shippingImportedAt).toLocaleString("zh-CN", { hour12: false }) : "无"}</b></div>
-                  <div className="flex justify-between gap-3"><span>存储状态</span><b className={dataStatus.storageError ? "text-red-600" : dataStatus.usingDefaultData ? "text-amber-600" : "text-emerald-600"}>{dataStatus.storageError ? "异常" : dataStatus.usingDefaultData ? "样例数据" : "已保存"}</b></div>
-                  {dataStatus.storageError && <div className="rounded border border-red-100 bg-red-50 px-2 py-1 text-red-700">{dataStatus.storageError}</div>}
-                </div>
-                <div className="px-3 py-2 border-t border-b text-xs font-medium text-slate-600">模板</div>
-                <button onClick={downloadCommissionTemplate} className="w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50">佣金表模板</button>
-                <button onClick={downloadShippingTemplate} className="w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50">第三方物流表模板</button>
-                <a href="/data/OGL_2026-08-24.xlsx" download className="block w-full px-3 py-1.5 text-left text-xs hover:bg-gray-50">OGL官方费率表（2026-08-24）</a>
-                <button onClick={downloadBatchTemplate} className="w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50">批量计算模板</button>
-                <div className="px-3 py-2 border-t text-xs font-medium text-slate-600">配置</div>
-                <button onClick={() => exportConfig(input)} className="w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50">导出配置</button>
-                <label className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:bg-gray-50 cursor-pointer">
-                  <FileText className="h-3 w-3" />
-                  <span>导入配置</span>
-                  <input type="file" accept=".json" className="hidden" onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const reader = new FileReader();
-                    reader.onload = (evt) => {
-                      try {
-                        const config = JSON.parse(evt.target?.result as string);
-                        if (config.input) {
-                          localStorage.setItem("ozon-calculator-input", config.input);
-                          window.location.reload();
-                        }
-                      } catch (err) { alert(`导入失败: ${err}`); }
-                    };
-                    reader.readAsText(file);
-                  }} />
-                </label>
-              </div>
-              )}
-            </div>
-            
-            {/* 经营模式 - 平台佣金口径 */}
-            <div className="hidden h-8 flex-shrink-0 items-center gap-1 rounded-md border border-border bg-secondary p-1 sm:flex">
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* 右侧：经营模式 + 汇率 + 告警弹窗 + 盈亏配色 + 主题 + 重置 */}
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <div role="group" aria-label="平台佣金模式" className="seg-tray hidden sm:inline-flex">
               {(["RFBS", "FBP"] as const).map((mode) => (
                 <Button
                   key={mode}
@@ -2067,14 +2044,14 @@ export default function Home() {
                   data-active={(input.fulfillmentMode || "RFBS") === mode}
                   aria-pressed={(input.fulfillmentMode || "RFBS") === mode}
                   onClick={() => setInput((prev) => ({ ...prev, fulfillmentMode: mode }))}
-                  className="h-6 px-2 text-[11px] font-bold"
+                  className="font-bold"
                   title={`${mode} 佣金模式`}
                 >
                   {mode}
                 </Button>
               ))}
             </div>
-            
+
             <ExchangeRateControl
               open={exchangeRatesOpen}
               onOpenChange={setExchangeRatesOpen}
@@ -2086,623 +2063,1016 @@ export default function Home() {
               loading={exchangeQuote.loading}
               failed={exchangeQuote.failed}
               onRefresh={() => void exchangeQuote.refresh(true)}
+              exchangeRateBuffer={input.exchangeRateBuffer}
+              onExchangeRateBufferChange={handleExchangeRateBufferChange}
+              customsReferenceRates={customsReferenceRates}
+              customsOverrideRubPerEur={input.importVat?.customsRubPerEur}
             />
 
-            {/* 提现/支付手续费 - 扁平紧凑 */}
-            <div className="hidden h-8 flex-shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 md:flex">
-              <span className="text-[11px] text-slate-500 whitespace-nowrap">提现</span>
-              <Input
-                type="number"
-                step="0.1"
-                min="0"
-                max="100"
-                value={input.withdrawalFee}
-                onChange={(e) => setInput(prev => ({ ...prev, withdrawalFee: parseFloat(e.target.value) || 0 }))}
-                className="h-6 w-[50px] bg-white px-2 text-xs"
-              />
-              <span className="text-[10px] text-slate-400">%</span>
-              <span className="ml-1 text-[11px] text-slate-500 whitespace-nowrap">支付</span>
-              <Input
-                type="number"
-                step="0.1"
-                min="0"
-                max="100"
-                value={input.paymentFee}
-                onChange={(e) => setInput(prev => ({ ...prev, paymentFee: parseFloat(e.target.value) || 0 }))}
-                className="h-6 w-[44px] bg-white px-2 text-xs"
-              />
-              <span className="text-[10px] text-slate-400">%</span>
+            <Button
+              type="button"
+              variant={dangerOrWarnCount > 0 ? "dangerSoft" : "outline"}
+              size="compact"
+              onClick={() => setShowDiagnostic((v) => !v)}
+              aria-expanded={showDiagnostic}
+              className="gap-1"
+              title="查看经营诊断与异常提醒"
+            >
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden md:inline">告警</span>
+              <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold leading-none tabular-nums ${
+                dangerOrWarnCount > 0 ? "bg-red-600 text-white" : "bg-secondary text-muted-foreground"
+              }`}>
+                {actionableAlerts.length}
+              </span>
+            </Button>
+
+            <div className="hidden md:inline-flex">
+              <ProfitPaletteToggle />
             </div>
-            
+
             <ThemeToggle />
-            {/* 重置按钮 */}
-            <div className="hidden border-l border-slate-300 pl-2 sm:block">
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="dangerSoft" size="iconXs" onClick={handleReset} className="p-0">
-                      <RotateCcw className="h-3.5 w-3.5" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent><p className="text-xs">重置全部</p></TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
-            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="compact"
+              onClick={handleReset}
+              className="gap-1 border-red-200 text-red-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700"
+              title="重置全部参数为默认值"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden xl:inline">重置</span>
+            </Button>
           </div>
+        </div>
+
+        {/* 小屏工作区导航条 */}
+        <div className="border-t border-border bg-secondary/45 px-3 py-1.5 lg:hidden">
+          <nav aria-label="移动端工作区切换" className="seg-tray grid w-full grid-cols-3">
+            {([
+              { id: "single" as const, label: "单品精算", count: 0 },
+              { id: "batch" as const, label: "批量核算", count: batchResults.length },
+              { id: "data" as const, label: "数据中心", count: 0 },
+            ]).map((ws) => (
+              <Button
+                key={ws.id}
+                type="button"
+                variant="segmented"
+                size="xs"
+                data-active={activeWorkspace === ws.id}
+                onClick={() => setActiveWorkspace(ws.id)}
+                className="justify-center gap-1"
+              >
+                <span>{ws.label}</span>
+                {ws.count > 0 && <span className="tabular-nums">({ws.count})</span>}
+              </Button>
+            ))}
+          </nav>
         </div>
       </header>
-      
+
       {/* 🔹 上传成功/失败提示 - 浮动Toast */}
       {uploadToast && (
-        <div className={`fixed top-14 right-4 z-[100] px-4 py-3 rounded-lg shadow-xl border-2 text-sm font-medium transition-all animate-slide-in ${
-          uploadToast.type === 'success' 
-            ? 'bg-emerald-50 text-emerald-800 border-emerald-300' 
-            : 'bg-red-50 text-red-800 border-red-300'
+        <div className={`fixed top-16 right-4 z-[120] flex items-center gap-2 rounded-xl border-2 px-4 py-2.5 text-sm font-semibold shadow-xl transition-all animate-slide-in ${
+          uploadToast.type === "success"
+            ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/90 dark:text-emerald-200"
+            : "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/90 dark:text-red-200"
         }`}>
-          {uploadToast.message}
-          <button onClick={() => setUploadToast(null)} className="ml-2 opacity-50 hover:opacity-100">✕</button>
+          <span>{uploadToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setUploadToast(null)}
+            aria-label="关闭提示"
+            className="rounded p-0.5 opacity-65 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
-      
-      {/* 🔹 全局诊断通栏 - 无阻断时可折叠 */}
-      <div 
-        id="global-diagnostic-bar"
-        className={`mx-auto flex w-full max-w-[1480px] items-center overflow-hidden border-b border-slate-200 bg-slate-50 px-3 transition-all duration-200 ${
-          diagnosticBarCollapsed && topAlerts.length === 0
-            ? "h-1 cursor-pointer hover:bg-slate-200"
-            : "h-9 py-1"
-        }`}
-        style={{ minHeight: diagnosticBarCollapsed && topAlerts.length === 0 ? '4px' : '36px' }}
-        onClick={() => {
-          if (diagnosticBarCollapsed && topAlerts.length === 0) {
-            setDiagnosticBarCollapsed(false);
-          }
-        }}
-      >
-        {diagnosticBarCollapsed && topAlerts.length === 0 ? (
-          <div className="flex w-full items-center justify-center">
-            <span className="text-[9px] text-slate-300">•</span>
-          </div>
-        ) : (
-          <>
-            <TopAlertBar items={topAlerts} onDismiss={handleDismissTopAlert} />
-            {topAlerts.length === 0 && (
-              <button
-                type="button"
-                onClick={() => setDiagnosticBarCollapsed(true)}
-                className="ml-auto text-[10px] text-slate-400 hover:text-slate-600 shrink-0"
-                title="折叠诊断栏"
-              >
-                ✕
-              </button>
-            )}
-          </>
-        )}
 
-        {showDiagnostic && (
-          <>
-            <div className="fixed inset-0 z-[70] bg-black/20" onClick={() => setShowDiagnostic(false)} />
-            <div className="fixed left-1/2 top-[96px] z-[75] w-[520px] max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-lg border border-slate-200 bg-white p-4 text-xs text-slate-700 shadow-2xl">
-              <div className="mb-3 flex items-center justify-between">
-                <div className="font-bold text-slate-800">经营状态诊断</div>
-                <button onClick={() => setShowDiagnostic(false)} className="rounded px-2 py-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">关闭</button>
+      {/* 🔹 经营诊断弹窗（替代原跑马灯，按需点击或由阻断横幅触发） */}
+      {showDiagnostic && (
+        <>
+          <div className="fixed inset-0 z-[130] bg-black/30 backdrop-blur-[1px]" onClick={() => setShowDiagnostic(false)} />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="经营状态与告警诊断"
+            className="fixed left-1/2 top-20 z-[135] max-h-[calc(100dvh-6.5rem)] w-[580px] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-y-auto rounded-2xl border border-border bg-card p-4 text-xs text-foreground shadow-2xl"
+          >
+            <div className="mb-3 flex items-center justify-between border-b border-border pb-2.5">
+              <div className="flex items-center gap-2 text-sm font-extrabold">
+                <ShieldAlert className="h-4 w-4 text-primary" aria-hidden="true" />
+                <span>经营状态与风险诊断</span>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div className="rounded border bg-slate-50 p-2">
-                  <div className="text-slate-500">可用物流</div>
-                  <div className="mt-1 text-lg font-bold text-slate-800">{shippingChannels.available.length}</div>
-                </div>
-                <div className="rounded border bg-slate-50 p-2">
-                  <div className="text-slate-500">不可用物流</div>
-                  <div className="mt-1 text-lg font-bold text-slate-800">{shippingChannels.unavailable.length}</div>
-                </div>
-                <div className="rounded border bg-slate-50 p-2">
-                  <div className="text-slate-500">当前净利</div>
-                  <div className={`mt-1 text-lg font-bold ${getFinanceTextClass(result.netProfit)}`}>¥{result.netProfit.toFixed(2)}</div>
-                </div>
-                <div className="rounded border bg-slate-50 p-2">
-                  <div className="text-slate-500">数据口径</div>
-                  <div className="mt-1 text-sm font-bold text-slate-800">{dataStatus.label}</div>
+              <Button type="button" variant="outline" size="xs" onClick={() => setShowDiagnostic(false)}>
+                关闭
+              </Button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-xl border border-border bg-secondary/50 p-2.5">
+                <div className="text-[11px] text-muted-foreground">可用物流</div>
+                <div className="mt-1 text-lg font-extrabold text-foreground tabular-nums">{shippingChannels.available.length}</div>
+              </div>
+              <div className="rounded-xl border border-border bg-secondary/50 p-2.5">
+                <div className="text-[11px] text-muted-foreground">不可用物流</div>
+                <div className="mt-1 text-lg font-extrabold text-foreground tabular-nums">{shippingChannels.unavailable.length}</div>
+              </div>
+              <div className="rounded-xl border border-border bg-secondary/50 p-2.5">
+                <div className="text-[11px] text-muted-foreground">{result.afterSales ? "每笔下单预计净利" : "正常签收净利"}</div>
+                <div className={`mt-1 text-lg font-extrabold tabular-nums ${getFinanceTextClass(planningProfit)}`}>
+                  ¥{planningProfit.toFixed(2)}
                 </div>
               </div>
-              {shippingChannels.unavailable.length > 0 && (
-                <div className="mt-3">
-                  <div className="mb-2 font-semibold text-slate-700">拦截拆解</div>
-                  <div className="grid grid-cols-7 gap-1">
-                    {interceptionBreakdown.map((item) => (
-                      <div key={item.dimension} className="rounded border bg-white p-1.5 text-center">
-                        <div className="text-[10px] text-slate-500">{item.dimension}</div>
-                        <div className={`mt-1 font-bold ${item.count > 0 ? "text-red-700" : "text-slate-400"}`}>{item.count}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div className="mt-3 rounded bg-blue-50 p-2 text-blue-800">
-                {result.netProfit < 0
-                  ? "首要动作：先提高售价或降低采购/物流成本，恢复单件正利润。"
-                  : selectedBillingInfo?.isVolumetric
-                    ? "首要动作：当前触发计抛，优先优化包装尺寸。"
-                    : "当前没有严重阻断，可继续做批量 SKU 对比或导出单品报告。"}
+              <div className="rounded-xl border border-border bg-secondary/50 p-2.5">
+                <div className="text-[11px] text-muted-foreground">数据口径</div>
+                <div className="mt-1 truncate text-sm font-bold text-foreground">{dataStatus.label}</div>
               </div>
             </div>
-          </>
-        )}
 
-      </div>
-      
-      {/* 🔹 主内容区 - 四区紧凑经营工作台 */}
-      <main className="mx-auto flex-1 w-full max-w-[1480px] overflow-y-auto px-3 py-2 xl:overflow-hidden">
-        <section className="-mx-3 mb-2 flex min-h-14 flex-wrap items-center justify-center gap-2 rounded-lg border border-border bg-card px-3 py-2 shadow-panel">
-          {([
-            { label: "净利", value: `¥${result.netProfit.toFixed(1)}`, className: getFinanceTextClass(result.netProfit), important: true },
-            { label: "ROI", value: `${result.roi.toFixed(1)}%`, className: getFinanceTextClass(result.roi), important: true },
-            { label: "利润率", value: `${result.profitMargin.toFixed(1)}%`, className: getFinanceTextClass(result.profitMargin), important: true },
-          ] as const).map((item) => (
-            <div
-              key={item.label}
-              className="flex h-11 items-center justify-center gap-2 rounded-md border border-border bg-secondary px-3 min-w-0 sm:min-w-[120px]"
-            >
-              <span className="text-[11px] font-semibold text-slate-500">{item.label}</span>
-              <span className={`text-xl font-black leading-none tabular-nums ${item.className}`}>{item.value}</span>
-            </div>
-          ))}
-          <div className="mx-1 h-8 w-px bg-slate-200 shrink-0 hidden sm:block" />
-          {([
-            { label: "总成本", value: `¥${result.costs.total.toFixed(1)}`, className: "text-slate-800" },
-            { label: "佣金", value: `¥${result.costs.commission.toFixed(1)} (${result.commissionRate}%)`, className: "text-slate-800" },
-            { label: "售价", value: `¥${input.targetPriceRMB.toFixed(0)}`, className: "text-primary" },
-            { label: "可发渠道", value: `${shippingChannels.available.length}/${shippingChannels.available.length + shippingChannels.unavailable.length}`, className: shippingChannels.available.length > 0 ? "text-emerald-700" : "text-red-700" },
-          ] as const).map((item) => (
-            <div
-              key={item.label}
-              className="flex h-9 items-center justify-center gap-1.5 rounded-lg px-2.5"
-            >
-              <span className="text-[10px] font-medium text-muted-foreground">{item.label}</span>
-              <span className={`text-sm font-bold leading-none tabular-nums ${item.className}`}>{item.value}</span>
-            </div>
-          ))}
-        </section>
-
-        <div className="-mx-3 grid h-auto grid-cols-1 gap-2 overflow-visible lg:grid-cols-[350px_minmax(500px,1fr)] xl:h-[calc(100vh-9.25rem)] xl:grid-cols-[350px_minmax(480px,1fr)_390px] xl:overflow-hidden">
-          {/* 左侧输入区 */}
-          {/* 🔹 重构：Flex 纵向锁定 - 父容器撑满高度，内部独立滚动 */}
-          <div className="col-span-1 flex min-h-0 flex-col xl:h-full">
-            {/* 🔹 上部：参数输入区 - 独立滚动区域 */}
-            <div className="min-h-0 flex-1 overflow-y-auto pb-2 pr-1 scrollbar-thin">
-              <InputPanel
-                input={input}
-                onInputChange={handleInputChange}
-                rivalPrice={input.rivalPrice}
-                rivalCurrency={input.rivalCurrency}
-                currentProfitMargin={result.profitMargin}
-                pricingTargetMargin={targetMargin}
-                onPricingTargetChange={updateTargetMargin}
-                onApplyTwentyPercent={applyTwentyPercentTarget}
-                onOpenPricingRecommendations={openPricingRecommendations}
-                adRiskControl={result.adRiskControl}
-                shippingData={shippingData}
-                selectedBillingInfo={selectedBillingInfo}
-                lockedMargin={lockedMargin}
-                onToggleMarginLock={handleToggleMarginLock}
-                onCopyOzonPrice={handleCopyOzonPrice}
-                onOpenExchangeRates={() => setExchangeRatesOpen(true)}
-              />
-            </div>
-          </div>
-
-          {/* 中间财务看板 */}
-          <div className="col-span-1 min-h-0 overflow-y-visible pr-1 scrollbar-thin xl:overflow-y-auto xl:max-h-[calc(100vh-9.25rem)]">
-            <Dashboard
-              result={result}
-              input={input}
-              rivalPrice={input.rivalPrice}
-              rivalCurrency={input.rivalCurrency}
-              profitWarningThreshold={input.profitWarningThreshold}
-              shippingChannels={shippingChannels}
-              allShippingChannels={shippingData}
-              selectedChannel={selectedChannel}
-              onSelectChannel={handleSelectChannel}
-              profitCurve={profitCurve}
-              multiItemProfit={multiItemProfit}
-              sixTierPricing={displaySixTierPricing}
-              pricingRecommendations={pricingRecommendations}
-              pricingRecommendationIssue={recommendationIssue}
-              commission={commission}
-              onCopyOzonPrice={handleCopyOzonPrice}
-              onApplyPrice={applyPricingOption}
-            />
-          </div>
-
-          {/* 右侧物流列表 */}
-          <div className="col-span-1 flex min-h-0 flex-col gap-2 overflow-visible xl:h-full xl:overflow-hidden">
-            {/* 物流筛选区 */}
-            <div className="rounded-lg border border-border bg-card p-2 shadow-panel">
-              <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-sm font-semibold flex items-center gap-2">
-                  <Truck className="h-4 w-4 text-primary" />
-                  物流渠道
-                </h3>
-                <span className="text-[10px] text-muted-foreground">
-                  可用 {shippingChannels.available.length} / 总计 {shippingChannels.available.length + shippingChannels.unavailable.length}
-                </span>
-              </div>
-              <div role="group" aria-label="物流类型" className="mb-2 grid grid-cols-2 gap-2">
-                {([{ value: "thirdParty", label: "第三方物流" }, { value: "OGL", label: "官方 OGL 物流" }] as const).map(mode => (
-                  <Button key={mode.value} type="button" variant="segmented" className="min-h-11 px-2 text-xs"
-                    data-active={(input.logisticsMode || "thirdParty") === mode.value}
-                    aria-pressed={(input.logisticsMode || "thirdParty") === mode.value}
-                    onClick={() => { setSelectedChannelId(null); handleInputChange({ ...input, logisticsMode: mode.value, designatedProviders: [] }); }}>
-                    {mode.label}
-                  </Button>
-                ))}
-              </div>
-              {input.logisticsMode === "OGL" && (
-                <div className="mb-2 rounded-md border border-primary/15 bg-accent p-2 text-xs leading-5 text-foreground">
-                  <p>费用 = 运输费（固定费 + 每克运费）+ 电子服务费（货值2%，每票15–200卢布）。Big / Premium Big计抛，其余按实重。</p>
-                  <p>{dataStatus.officialOrigins.ogl
-                    ? "当前使用从官网同步的费率。"
-                    : shippingData.some((channel) => getLogisticsMode(channel) === "OGL" && channel.rateImportFileName) || importedDataMeta.shipping?.summary?.shippingModes?.includes("OGL")
-                      ? "当前使用导入的费率。"
-                      : `内置费率生效日：${OGL_RATE_DATE}。`}服务可用性以卖家账户为准。</p>
-                  <a href={OGL_SOURCE_URL} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-2">官方费用规则</a>
-                </div>
-              )}
-              {/* 物流多选筛选 */}
-              <div className="flex w-full flex-wrap gap-0.5 sm:gap-1">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="segmented"
-                  data-active={(input.designatedProviders || []).length === 0}
-                  onClick={() => handleInputChange({ ...input, designatedProviders: [] })}
-                >
-                  全部
-                </Button>
-                {/* 🔹 收藏夹筛选 */}
-                {favoriteChannels.length > 0 && (
+            <div className="mt-3">
+              <div className="mb-2 flex items-center justify-between font-bold text-foreground">
+                <span>实时告警与经营提示 ({actionableAlerts.length})</span>
+                {dismissedAlertIds.size > 0 && (
                   <Button
                     type="button"
+                    variant="outline"
                     size="xs"
-                    variant="segmented"
-                    data-active={(input.designatedProviders || []).includes("__favorites__")}
-                    onClick={() => {
-                      const current = input.designatedProviders || [];
-                      const newProviders = current.includes("__favorites__")
-                        ? current.filter(p => p !== "__favorites__")
-                        : [...current.filter(p => p !== "__favorites__"), "__favorites__"];
-                      handleInputChange({ ...input, designatedProviders: newProviders });
-                    }}
+                    onClick={() => setDismissedAlertIds(new Set())}
                   >
-                    <Star className="h-3 w-3" />
-                    收藏
+                    恢复已忽略提示
                   </Button>
                 )}
-                {[...new Set(shippingData.filter(ch => getLogisticsMode(ch) === (input.logisticsMode || "thirdParty")).map(ch => ch.thirdParty).filter(Boolean))].sort().map(provider => (
-                  <Button
-                    key={provider}
-                    type="button"
-                    size="xs"
-                    variant="segmented"
-                    data-active={(input.designatedProviders || []).includes(provider)}
-                    onClick={() => {
-                      const current = input.designatedProviders || [];
-                      const newProviders = current.includes(provider)
-                        ? current.filter(p => p !== provider)
-                        : [...current, provider];
-                      handleInputChange({ ...input, designatedProviders: newProviders });
-                    }}
-                  >
-                    {provider}
-                  </Button>
-                ))}
               </div>
-              {/* 🔹 推荐排序切换 */}
-              <div className="flex items-center gap-1 mt-2">
-                <span className="text-[10px] text-slate-400 mr-1">推荐:</span>
-                {[
-                  { key: 'cost' as const, label: '费用', icon: WalletCards },
-                  { key: 'time' as const, label: '时效', icon: Clock },
-                  { key: 'rating' as const, label: '评分', icon: Star },
-                ].map(({ key, label, icon: Icon }) => (
-                  <Button
-                    key={key}
-                    type="button"
-                    size="xs"
-                    variant="segmented"
-                    data-active={sortMode === key}
-                    onClick={() => setSortMode(key)}
-                  >
-                    <Icon className="h-3 w-3" />
-                    {label}
-                  </Button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1 mt-2">
-                <span className="text-[10px] text-slate-400 mr-1">货值:</span>
-                {[
-                  { key: "RMB" as const, label: "人民币货值" },
-                  { key: "RUB" as const, label: "卢布货值" },
-                ].map(({ key, label }) => (
-                  <Button
-                    key={key}
-                    type="button"
-                    size="xs"
-                    variant="segmented"
-                    data-active={input.valueLimitCurrency === key}
-                    onClick={() => handleInputChange({ ...input, valueLimitCurrency: key })}
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-            
-              {/* 🔹 唯一物流列表（唯一物流模块） */}
-            {selectedChannel && (
-              <div className="sticky top-0 z-10 overflow-hidden rounded-lg border-2 border-primary/35 bg-accent px-3 py-2 text-xs text-foreground shadow-panel">
-                <div className="absolute inset-y-0 left-0 w-1 bg-primary" aria-hidden="true" />
-                <div className="flex items-center justify-between gap-2 pl-1">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 font-black">
-                      <span className="rounded bg-card px-1.5 py-0.5 text-[10px] text-primary">当前计算物流</span>
-                      <span className="truncate">{selectedChannel.thirdParty || "Ozon"} / {selectedChannel.name}</span>
-                    </div>
-                    <div className="mt-1 truncate text-muted-foreground">
-                      物流总费 ¥{((channelCosts.get(selectedChannel.id) ?? 0) + (result.costs.oglServiceFee || 0)).toFixed(2)}
-                      <span className="mx-1">·</span>
-                      {selectedBillingInfo?.isVolumetric ? (
-                        <span className="inline-flex items-center gap-1">
-                          <span>计抛</span>
-                          <WeightWithKg weightG={selectedBillingInfo.billingWeight} kgClassName="text-muted-foreground" />
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1">
-                          <span>实重</span>
-                          <WeightWithKg weightG={selectedBillingInfo?.billingWeight || input.weight} kgClassName="text-muted-foreground" />
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="shrink-0 rounded-md bg-primary px-2 py-1 text-[10px] font-bold text-primary-foreground">
-                    已选中
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1 scrollbar-thin">
-              {/* 🔹 智能推荐提示 */}
-              {(!input.designatedProviders || input.designatedProviders.length === 0) && shippingChannels.available.length > 0 && (
-                <div className="rounded-lg border border-border bg-card p-2 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground">
-                      根据您的商品属性，已为您
-                      {sortMode === 'cost' ? '按费用推荐' : sortMode === 'time' ? '按时效推荐' : '按评分推荐'}
-                      ，前 <strong>{Math.min(shippingChannels.available.length, 10)}</strong> 条渠道
-                    </span>
-                  </div>
-                </div>
-              )}
-              
-              {/* 可用渠道 - 高密度信息卡片 */}
-              {sortedAvailableChannels.slice(0, showAllAvailable ? undefined : 10).map((channel) => {
-                const cost = channelCosts.get(channel.id) ?? 0;
-                const billing = channelBillingInfo.get(channel.id);
-                const isSelected = selectedChannel?.id === channel.id;
-                
-                return (
-                  <LogisticsCard
-                    key={channel.id}
-                    channel={channel}
-                    cost={cost}
-                    billing={billing}
-                    isSelected={isSelected}
-                    onClick={() => handleSelectChannel(channel)}
-                    input={input}
-                  />
-                );
-              })}
-              
-              {/* 🔹 可用渠道查看更多/收起 */}
-              {shippingChannels.available.length > 10 && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="compact"
-                  onClick={() => setShowAllAvailable(!showAllAvailable)}
-                  className="w-full text-blue-600"
-                >
-                  {showAllAvailable ? (
-                    <>收起渠道</>
-                  ) : (
-                    <>查看全部 {shippingChannels.available.length} 条可用渠道</>
-                  )}
-                </Button>
-              )}
-              
-              {/* 不可用渠道（灰色卡片 + 红色拦截原因，下沉底部） */}
-              {shippingChannels.unavailable.length > 0 && (
-                <div className="mt-3 border-t border-dashed border-slate-300 pt-3">
-                  <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-500">
-                    <div className="flex items-center gap-2 font-semibold">
-                    <AlertCircle className="h-4 w-4" />
-                    不可用渠道 ({shippingChannels.unavailable.length})
-                    </div>
-                    {!showAllUnavailable && unavailableReasonSummary.length > 0 && (
-                      <div className="flex min-w-0 flex-wrap justify-end gap-1">
-                        {unavailableReasonSummary.map((item) => (
-                          <span key={item.reason} className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-medium text-red-700">
-                            {item.reason} {item.count}
-                          </span>
-                        ))}
+              {actionableAlerts.length > 0 ? (
+                <div className="space-y-1.5">
+                  {actionableAlerts.map((item) => (
+                    <div
+                      key={item.id}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${topAlertClassBySeverity[item.severity]}`}
+                    >
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <span className="break-words">{item.label}</span>
+                        {item.detail}
+                        {item.action}
                       </div>
-                    )}
-                  </div>
-                  <div className="space-y-2">
-                    {showAllUnavailable && sortedUnavailableChannels.map((channel) => (
-                      <div key={channel.id} className="rounded-lg border border-slate-200 bg-slate-100/60 p-2 opacity-70 transition-opacity hover:opacity-90">
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex-1 min-w-0">
-                            <div className="text-sm font-medium text-slate-600 truncate">
-                              {channel.thirdParty} - {channel.name}
-                            </div>
-                          </div>
-                        </div>
-                        {/* 红色拦截原因 */}
-                        <div className="flex items-start gap-2 bg-red-50 border border-red-100 p-2 rounded">
-                          <AlertCircle className="h-3.5 w-3.5 text-red-500 shrink-0 mt-0.5" />
-                          <span className="text-[10px] text-red-600 font-medium leading-relaxed">{channel.reason}</span>
-                        </div>
-                      </div>
-                    ))}
-                    {/* 🔹 不可用渠道查看更多/收起 */}
-                    {shippingChannels.unavailable.length > 0 && (
-                      <Button
+                      <button
                         type="button"
-                        variant="ghost"
-                        size="compact"
-                        onClick={() => setShowAllUnavailable(!showAllUnavailable)}
-                        className="w-full text-slate-500"
+                        aria-label="忽略此提示"
+                        onClick={() => handleDismissTopAlert(item.id)}
+                        className="rounded p-1 opacity-65 hover:bg-white/60 hover:opacity-100"
                       >
-                        {showAllUnavailable ? (
-                          <>收起不可用渠道</>
-                        ) : (
-                          <>查看全部 {shippingChannels.unavailable.length} 条不可用渠道</>
-                        )}
-                      </Button>
-                    )}
-                  </div>
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-emerald-200 bg-profit-pos-soft px-3 py-2 font-medium text-profit-pos">
+                  当前参数、税费与物流状态正常，暂无异常告警。
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      </main>
 
-      {(batchResults.length > 0 || batchError) && (
-        <div className="fixed bottom-4 left-4 z-[90] w-[720px] max-w-[calc(100vw-2rem)] max-h-[54vh] overflow-hidden rounded-lg border border-slate-200 bg-white shadow-2xl">
-          <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
-            <div>
-              <div className="text-sm font-bold text-slate-800">批量计算结果</div>
-              <div className="text-[11px] text-slate-500">
-                成功 {successfulBatchResults.length} 行 / 失败 {failedBatchResults.length + (batchError ? 1 : 0)} 项
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="flex h-7 items-center rounded-md border border-slate-200 bg-slate-50 p-0.5">
-                {[
-                  { key: "profit" as BatchSortMode, label: "净利" },
-                  { key: "roi" as BatchSortMode, label: "ROI" },
-                  { key: "risk" as BatchSortMode, label: "风险" },
-                  { key: "available" as BatchSortMode, label: "渠道" },
-                  { key: "volumetric" as BatchSortMode, label: "计抛" },
-                ].map(({ key, label }) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setBatchSortMode(key)}
-                    className={`h-6 rounded px-2 text-[11px] font-bold transition-colors ${
-                      batchSortMode === key
-                        ? "bg-white text-indigo-700 shadow-sm border border-slate-200"
-                        : "text-slate-500 hover:text-slate-700"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={handleExportBatchResults}
-                className="rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
-              >
-                导出
-              </button>
-              <button
-                type="button"
-                onClick={handleClearBatchResults}
-                className="rounded border border-slate-200 px-2 py-1 text-xs text-slate-500 hover:bg-slate-50"
-              >
-                清空
-              </button>
-            </div>
-          </div>
-          <div className="max-h-[42vh] overflow-y-auto p-3 space-y-3">
-            {batchError && (
-              <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-800 whitespace-pre-line">
-                {batchError}
-              </div>
-            )}
-            {successfulBatchResults.length > 0 && (
-              <div>
-                <div className="mb-2 text-[11px] font-semibold text-emerald-700">成功结果</div>
-                <div className="overflow-x-auto rounded border border-slate-200">
-                  <table className="min-w-[850px] w-full text-[11px]">
-                    <thead className="bg-slate-50 text-slate-500">
-                      <tr>
-                        <th className="p-2 text-left">行/SKU</th>
-                        <th className="p-2 text-left">类目</th>
-                        <th className="p-2 text-right">售价</th>
-                        <th className="p-2 text-right">佣金</th>
-                        <th className="p-2 text-right">净利</th>
-                        <th className="p-2 text-right">ROI</th>
-                        <th className="p-2 text-right">利润率</th>
-                        <th className="p-2 text-center">风险</th>
-                        <th className="p-2 text-center">可发</th>
-                        <th className="p-2 text-left">推荐物流</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {successfulBatchResults.slice(0, 20).map((item) => (
-                        <tr key={`success-${item.rowIndex}`} className={`border-t transition-colors hover:bg-slate-50 ${
-                          (item.netProfit ?? 0) < 0
-                            ? "bg-red-50/40"
-                            : (item.roi ?? 0) < 10
-                              ? "bg-amber-50/30"
-                              : ""
-                        }`}>
-                          <td className="p-2 font-medium text-slate-700">#{item.rowIndex} {item.sku || ""}</td>
-                          <td className="p-2 text-slate-600">{item.input.secondaryCategory}</td>
-                          <td className="p-2 text-right font-semibold text-indigo-700">¥{((item.displayTargetPriceRMB ?? item.input.targetPriceRMB) || 0).toFixed(0)}</td>
-                          <td className="p-2 text-right font-semibold text-slate-700">
-                            {item.result ? `¥${item.result.costs.commission.toFixed(2)} (${item.result.commissionRate}%)` : "-"}
-                          </td>
-                          <td className={`p-2 text-right font-bold ${getFinanceTextClass(item.netProfit)}`}>¥{(item.netProfit ?? 0).toFixed(2)}</td>
-                          <td className={`p-2 text-right font-semibold ${getFinanceTextClass(item.roi)}`}>{(item.roi ?? 0).toFixed(1)}%</td>
-                          <td className={`p-2 text-right font-semibold ${getFinanceTextClass(item.profitMargin)}`}>{(item.profitMargin ?? 0).toFixed(1)}%</td>
-                          <td className="p-2 text-center">
-                            <span className={`rounded-full px-2 py-0.5 font-bold ${
-                              item.riskLevel === "高" ? "bg-red-50 text-red-700" : item.riskLevel === "中" ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"
-                            }`}>{item.riskLevel}</span>
-                          </td>
-                          <td className="p-2 text-center">{item.availableChannelCount}{item.hasVolumetric ? " / 计抛" : ""}</td>
-                          <td className="p-2 text-slate-600 truncate max-w-[180px]">{item.selectedChannel?.thirdParty} / {item.selectedChannel?.name}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-            {failedBatchResults.length > 0 && (
-              <div>
-                <div className="mb-2 text-[11px] font-semibold text-red-700">失败行</div>
-                <div className="space-y-2">
-                  {failedBatchResults.slice(0, 8).map((item) => (
-                    <div key={`failed-${item.rowIndex}`} className="rounded border border-red-100 bg-red-50/70 px-3 py-2 text-[11px] text-red-700">
-                      第 {item.rowIndex} 行{item.sku ? ` / ${item.sku}` : ""}：{item.errorReason}
-                      {item.suggestedPriceRMB && (
-                        <span className="ml-2 font-bold">建议售价 ≥ ¥{Math.ceil(item.suggestedPriceRMB)}</span>
-                      )}
+            {shippingChannels.unavailable.length > 0 && (
+              <div className="mt-3">
+                <div className="mb-2 font-bold text-foreground">物流拦截拆解</div>
+                <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-7">
+                  {interceptionBreakdown.map((item) => (
+                    <div key={item.dimension} className="rounded-lg border border-border bg-secondary/50 p-1.5 text-center">
+                      <div className="text-[10px] text-muted-foreground">{item.dimension}</div>
+                      <div className={`mt-1 font-bold tabular-nums ${item.count > 0 ? "text-red-600" : "text-muted-foreground"}`}>{item.count}</div>
                     </div>
                   ))}
                 </div>
               </div>
             )}
+
+            <div className="mt-3 rounded-xl border border-primary/20 bg-accent p-2.5 text-primary">
+              {planningProfit < 0
+                ? "首要动作：先提高售价或降低采购/物流成本，恢复单件正利润。"
+                : selectedBillingInfo?.isVolumetric
+                  ? "首要动作：当前触发计抛，优先优化包装尺寸。"
+                  : "当前没有严重阻断，可继续对比方案、做批量 SKU 核算或导出单品报告。"}
+            </div>
           </div>
-        </div>
+        </>
       )}
+      {/* 🔹 主内容区 - 三工作区切换（单品精算 / 批量核算 / 数据与费率中心） */}
+      <main className="mx-auto flex-1 w-full max-w-[1520px] px-3 py-3">
+        {activeWorkspace === "single" && (
+          <div className="flex flex-col gap-3 xl:flex-row xl:items-start">
+            {/* 左侧参数输入栏 */}
+            <aside className="w-full shrink-0 xl:sticky xl:top-[68px] xl:h-[calc(100vh-5.25rem)] xl:w-[368px]">
+              <div className="h-full overflow-y-visible pr-0.5 scrollbar-thin xl:overflow-y-auto xl:pr-1">
+                <InputPanel
+                  input={input}
+                  onInputChange={handleInputChange}
+                  rivalPrice={input.rivalPrice}
+                  rivalCurrency={input.rivalCurrency}
+                  currentProfitMargin={planningMargin}
+                  pricingTargetMargin={targetMargin}
+                  onPricingTargetChange={updateTargetMargin}
+                  onApplyTwentyPercent={applyTwentyPercentTarget}
+                  onOpenPricingRecommendations={openPricingRecommendations}
+                  adRiskControl={result.adRiskControl}
+                  shippingData={shippingData}
+                  selectedBillingInfo={selectedBillingInfo}
+                  lockedMargin={lockedMargin}
+                  onToggleMarginLock={handleToggleMarginLock}
+                  onCopyOzonPrice={handleCopyOzonPrice}
+                  onOpenExchangeRates={() => setExchangeRatesOpen(true)}
+                />
+              </div>
+            </aside>
+
+            {/* 中间主财务精算区 */}
+            <div className="min-w-0 flex-1 flex flex-col gap-3">
+              {/* 阻断级横幅：仅在亏损或零可用物流渠道时显示 */}
+              {hasBlockingCondition && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-[1.5px] border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-800 shadow-xs dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-200"
+                >
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" aria-hidden="true" />
+                    <span>
+                      {shippingChannels.available.length === 0 && shippingData.length > 0
+                        ? `当前商品无可用物流渠道（共 ${shippingChannels.unavailable.length} 条被拦截：${summarizeInterceptionReasons(shippingChannels.unavailable)}）`
+                        : `当前定价处于亏损状态（预计净亏 ¥${Math.abs(planningProfit).toFixed(2)}），建议先调价或核查成本及税费。`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {shippingChannels.available.length === 0 && shippingData.length > 0 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => setLogisticsPanelOpen(true)}
+                        className="border-red-300 bg-card text-red-700 hover:bg-red-100"
+                      >
+                        查看拦截物流
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="dangerSoft"
+                      size="xs"
+                      onClick={() => setShowDiagnostic(true)}
+                    >
+                      查看完整诊断
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* 核心 KPI 条 */}
+              <section
+                aria-label="核心财务指标"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2.5 shadow-panel"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {([
+                    { label: result.afterSales ? "预计净利" : "签收净利", value: `¥${planningProfit.toFixed(1)}`, className: getFinanceTextClass(planningProfit) },
+                    { label: "ROI", value: `${planningRoi.toFixed(1)}%`, className: getFinanceTextClass(planningRoi) },
+                    { label: "利润率", value: `${planningMargin.toFixed(1)}%`, className: getFinanceTextClass(planningMargin) },
+                  ] as const).map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex h-11 items-center gap-2 rounded-lg border border-border bg-secondary/70 px-3"
+                    >
+                      <span className="text-[11px] font-semibold text-muted-foreground">{item.label}</span>
+                      <span className={`text-lg font-black leading-none tabular-nums sm:text-xl ${item.className}`}>{item.value}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <div className="flex items-center gap-1">
+                    <span className="text-muted-foreground">签收总成本</span>
+                    <span className="font-bold text-foreground tabular-nums">¥{result.costs.total.toFixed(1)}</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-muted-foreground">佣金</span>
+                    <span className="font-bold text-foreground tabular-nums">¥{result.costs.commission.toFixed(1)} ({result.commissionRate}%)</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-muted-foreground">售价</span>
+                    <span className="font-bold text-primary tabular-nums">¥{input.targetPriceRMB.toFixed(0)}</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-muted-foreground">可发渠道</span>
+                    <span className={`font-bold tabular-nums ${shippingChannels.available.length > 0 ? "text-profit-pos" : "text-profit-neg"}`}>
+                      {shippingChannels.available.length}/{shippingChannels.available.length + shippingChannels.unavailable.length}
+                    </span>
+                  </div>
+                  <div className="sm:hidden">
+                    <div role="group" aria-label="移动端平台佣金模式" className="seg-tray">
+                      {(["RFBS", "FBP"] as const).map((mode) => (
+                        <Button
+                          key={mode}
+                          type="button"
+                          variant="segmented"
+                          size="xs"
+                          data-active={(input.fulfillmentMode || "RFBS") === mode}
+                          aria-pressed={(input.fulfillmentMode || "RFBS") === mode}
+                          onClick={() => setInput((prev) => ({ ...prev, fulfillmentMode: mode }))}
+                          className="font-bold"
+                        >
+                          {mode}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {selectedChannel && (
+                <ChannelElectronicFee
+                  channel={selectedChannel}
+                  value={input.logisticsFeeOverrides?.[selectedChannel.id]}
+                  onChange={(electronicFee) => setInput((prev) => ({
+                    ...prev,
+                    logisticsFeeOverrides: { ...prev.logisticsFeeOverrides, [selectedChannel.id]: electronicFee },
+                  }))}
+                />
+              )}
+              {/* 物流方案 2 + 3 联动：收起右侧时平滑显示顶部 3 卡速选 */}
+              <div
+                aria-hidden={logisticsPanelOpen}
+                className={`grid logistics-morph-transition transition-[grid-template-rows,opacity,transform,margin] duration-300 ease-out ${
+                  logisticsPanelOpen
+                    ? "grid-rows-[0fr] opacity-0 -translate-y-2 pointer-events-none -mb-3"
+                    : "grid-rows-[1fr] opacity-100 translate-y-0"
+                }`}
+              >
+                <div className="overflow-hidden">
+                  <LogisticsQuickStrip
+                    availableChannels={sortedAvailableChannels}
+                    unavailableChannels={shippingChannels.unavailable}
+                    selectedChannel={selectedChannel}
+                    channelCosts={channelCosts}
+                    channelBillingInfo={channelBillingInfo}
+                    input={input}
+                    logisticsMode={input.logisticsMode || "thirdParty"}
+                    onModeChange={(mode) => {
+                      setSelectedChannelId(null);
+                      handleInputChange({ ...input, logisticsMode: mode, designatedProviders: [] });
+                    }}
+                    onSelectChannel={handleSelectChannel}
+                    onExpandPanel={() => setLogisticsPanelOpen(true)}
+                  />
+                </div>
+              </div>
+
+              {/* 单品工作区子页签 + 右侧物流抽屉开关 */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div role="tablist" aria-label="财务分析子视图" className="seg-tray">
+                  <Button
+                    type="button"
+                    role="tab"
+                    aria-selected={singleSubTab === "overview"}
+                    variant="segmented"
+                    size="sm"
+                    data-active={singleSubTab === "overview"}
+                    onClick={() => setSingleSubTab("overview")}
+                    className="gap-1.5"
+                  >
+                    <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>总览与智能定价</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    role="tab"
+                    aria-selected={singleSubTab === "charts"}
+                    variant="segmented"
+                    size="sm"
+                    data-active={singleSubTab === "charts"}
+                    onClick={() => setSingleSubTab("charts")}
+                    className="gap-1.5"
+                  >
+                    <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>图表与压测</span>
+                  </Button>
+                </div>
+
+                {logisticsPanelOpen && (
+                  <Button
+                    type="button"
+                    variant="tint"
+                    size="compact"
+                    onClick={() => setLogisticsPanelOpen(false)}
+                    className="gap-1.5"
+                  >
+                    <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>收起侧边物流面板</span>
+                  </Button>
+                )}
+              </div>
+
+              <Dashboard
+                result={result}
+                input={input}
+                rivalPrice={input.rivalPrice}
+                rivalCurrency={input.rivalCurrency}
+                profitWarningThreshold={input.profitWarningThreshold}
+                shippingChannels={shippingChannels}
+                allShippingChannels={shippingData}
+                selectedChannel={selectedChannel}
+                onSelectChannel={handleSelectChannel}
+                profitCurve={profitCurve}
+                multiItemProfit={multiItemProfit}
+                sixTierPricing={displaySixTierPricing}
+                pricingRecommendations={pricingRecommendations}
+                pricingRecommendationIssue={recommendationIssue}
+                commission={commission}
+                onCopyOzonPrice={handleCopyOzonPrice}
+                onApplyPrice={applyPricingOption}
+                activeSubTab={singleSubTab}
+                onExchangeRateBufferChange={handleExchangeRateBufferChange}
+              />
+            </div>
+
+            {/* 右侧物流侧边面板：桌面端平滑宽度/位移展开 */}
+            <aside
+              aria-hidden={!logisticsPanelOpen}
+              className={`hidden xl:block shrink-0 logistics-morph-transition transition-[width,opacity,transform] duration-300 ease-out ${
+                logisticsPanelOpen
+                  ? "w-[368px] opacity-100 translate-x-0"
+                  : "w-0 opacity-0 translate-x-6 overflow-hidden pointer-events-none"
+              }`}
+            >
+              <div className="w-[368px] xl:sticky xl:top-[68px] xl:h-[calc(100vh-5.25rem)]">
+                <LogisticsSidePanel
+                  shippingData={shippingData}
+                  availableChannels={shippingChannels.available}
+                  sortedAvailableChannels={sortedAvailableChannels}
+                  unavailableChannels={shippingChannels.unavailable}
+                  sortedUnavailableChannels={sortedUnavailableChannels}
+                  unavailableReasonSummary={unavailableReasonSummary}
+                  selectedChannel={selectedChannel}
+                  selectedBillingInfo={selectedBillingInfo}
+                  channelCosts={channelCosts}
+                  channelBillingInfo={channelBillingInfo}
+                  oglServiceFee={result.costs.oglServiceFee || 0}
+                  input={input}
+                  favoriteChannels={favoriteChannels}
+                  sortMode={sortMode}
+                  showAllAvailable={showAllAvailable}
+                  showAllUnavailable={showAllUnavailable}
+                  hasOfficialOglOrigin={Boolean(dataStatus.officialOrigins.ogl)}
+                  hasImportedOgl={hasImportedOgl}
+                  onSortModeChange={setSortMode}
+                  onToggleShowAllAvailable={() => setShowAllAvailable((v) => !v)}
+                  onToggleShowAllUnavailable={() => setShowAllUnavailable((v) => !v)}
+                  onInputChange={handleInputChange}
+                  onSelectChannel={handleSelectChannel}
+                  onResetChannel={() => setSelectedChannelId(null)}
+                  onCollapsePanel={() => setLogisticsPanelOpen(false)}
+                />
+              </div>
+            </aside>
+
+            {/* 窄屏 (<xl) 侧滑物流抽屉 */}
+            {logisticsPanelOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-[110] bg-black/35 backdrop-blur-[1px] xl:hidden"
+                  onClick={() => setLogisticsPanelOpen(false)}
+                />
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="物流比选面板"
+                  className="fixed inset-y-0 right-0 z-[115] w-[368px] max-w-[92vw] overflow-y-auto border-l border-border bg-background p-3 shadow-2xl xl:hidden"
+                >
+                  <LogisticsSidePanel
+                    shippingData={shippingData}
+                    availableChannels={shippingChannels.available}
+                    sortedAvailableChannels={sortedAvailableChannels}
+                    unavailableChannels={shippingChannels.unavailable}
+                    sortedUnavailableChannels={sortedUnavailableChannels}
+                    unavailableReasonSummary={unavailableReasonSummary}
+                    selectedChannel={selectedChannel}
+                    selectedBillingInfo={selectedBillingInfo}
+                    channelCosts={channelCosts}
+                    channelBillingInfo={channelBillingInfo}
+                    oglServiceFee={result.costs.oglServiceFee || 0}
+                    input={input}
+                    favoriteChannels={favoriteChannels}
+                    sortMode={sortMode}
+                    showAllAvailable={showAllAvailable}
+                    showAllUnavailable={showAllUnavailable}
+                    hasOfficialOglOrigin={Boolean(dataStatus.officialOrigins.ogl)}
+                    hasImportedOgl={hasImportedOgl}
+                    onSortModeChange={setSortMode}
+                    onToggleShowAllAvailable={() => setShowAllAvailable((v) => !v)}
+                    onToggleShowAllUnavailable={() => setShowAllUnavailable((v) => !v)}
+                    onInputChange={handleInputChange}
+                    onSelectChannel={handleSelectChannel}
+                    onResetChannel={() => setSelectedChannelId(null)}
+                    onCollapsePanel={() => setLogisticsPanelOpen(false)}
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* 工作区 2：批量核算全屏工作台 */}
+        {activeWorkspace === "batch" && (
+          <section aria-label="批量核算工作台" className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 shadow-panel">
+              <div>
+                <h1 className="flex items-center gap-2 text-base font-extrabold text-foreground">
+                  <Layers className="h-4 w-4 text-primary" aria-hidden="true" />
+                  <span>批量 SKU 核算工作台</span>
+                </h1>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  使用当前汇率、汇率安全缓冲、广告/税费及退货参数批量测算多款商品利润与推荐渠道。支持一键载入单品精算微调。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex cursor-pointer">
+                  <span className="inline-flex h-8 items-center gap-1.5 rounded-lg border-[1.5px] border-primary bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-sm hover:bg-primary/90">
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{isBatchCalculating ? "批量计算中…" : "导入批量计算表"}</span>
+                  </span>
+                  <input
+                    type="file"
+                    accept=".csv,.xlsx,.xls"
+                    className="hidden"
+                    onChange={handleBatchFileUpload}
+                    disabled={isBatchCalculating}
+                  />
+                </label>
+                <Button type="button" variant="outline" size="compact" onClick={downloadBatchTemplate}>
+                  下载批量模板
+                </Button>
+                <Button
+                  type="button"
+                  variant="tint"
+                  size="compact"
+                  disabled={batchResults.length === 0}
+                  onClick={handleExportBatchResults}
+                >
+                  导出结果 CSV
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="compact"
+                  disabled={batchResults.length === 0 && !batchError}
+                  onClick={handleClearBatchResults}
+                >
+                  清空记录
+                </Button>
+              </div>
+            </div>
+
+            {batchError && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-900 whitespace-pre-line dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+                {batchError}
+              </div>
+            )}
+
+            {batchResults.length > 0 ? (
+              <>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div className="rounded-xl border border-border bg-card p-3 shadow-xs">
+                    <div className="text-[11px] text-muted-foreground">成功核算行数</div>
+                    <div className="mt-1 text-2xl font-black text-foreground tabular-nums">{successfulBatchResults.length}</div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card p-3 shadow-xs">
+                    <div className="text-[11px] text-muted-foreground">正利润 SKU</div>
+                    <div className="mt-1 text-2xl font-black text-profit-pos tabular-nums">
+                      {successfulBatchResults.filter((item) => (item.netProfit ?? 0) >= 0).length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card p-3 shadow-xs">
+                    <div className="text-[11px] text-muted-foreground">高风险 / 亏损 SKU</div>
+                    <div className="mt-1 text-2xl font-black text-profit-neg tabular-nums">
+                      {successfulBatchResults.filter((item) => item.riskLevel === "高" || (item.netProfit ?? 0) < 0).length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-card p-3 shadow-xs">
+                    <div className="text-[11px] text-muted-foreground">失败 / 拦截行</div>
+                    <div className="mt-1 text-2xl font-black text-amber-600 tabular-nums">{failedBatchResults.length}</div>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-border bg-card p-3 shadow-panel">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-bold text-foreground">核算明细列表（最多显示前 200 行，导出包含全部行）</div>
+                    <div role="group" aria-label="批量排序方式" className="seg-tray">
+                      {[
+                        { key: "profit" as BatchSortMode, label: "按净利" },
+                        { key: "roi" as BatchSortMode, label: "按 ROI" },
+                        { key: "risk" as BatchSortMode, label: "按风险" },
+                        { key: "available" as BatchSortMode, label: "按可用渠道" },
+                        { key: "volumetric" as BatchSortMode, label: "按计抛" },
+                      ].map(({ key, label }) => (
+                        <Button
+                          key={key}
+                          type="button"
+                          variant="segmented"
+                          size="xs"
+                          data-active={batchSortMode === key}
+                          onClick={() => setBatchSortMode(key)}
+                        >
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {successfulBatchResults.length > 0 && (
+                    <div className="overflow-x-auto rounded-lg border border-border">
+                      <table className="min-w-[980px] w-full text-xs">
+                        <thead className="bg-secondary/75 text-muted-foreground">
+                          <tr>
+                            <th className="p-2.5 text-left font-semibold">行 / SKU</th>
+                            <th className="p-2.5 text-left font-semibold">二级类目</th>
+                            <th className="p-2.5 text-right font-semibold">售价</th>
+                            <th className="p-2.5 text-right font-semibold">佣金</th>
+                            <th className="p-2.5 text-right font-semibold">净利</th>
+                            <th className="p-2.5 text-right font-semibold">ROI</th>
+                            <th className="p-2.5 text-right font-semibold">利润率</th>
+                            <th className="p-2.5 text-center font-semibold">风险</th>
+                            <th className="p-2.5 text-center font-semibold">可发渠道</th>
+                            <th className="p-2.5 text-left font-semibold">推荐物流</th>
+                            <th className="p-2.5 text-right font-semibold">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {successfulBatchResults.slice(0, 200).map((item) => (
+                            <tr
+                              key={`success-${item.rowIndex}`}
+                              className={`border-t border-border transition-colors hover:bg-accent/35 ${
+                                (item.netProfit ?? 0) < 0
+                                  ? "bg-profit-neg-soft/50"
+                                  : (item.roi ?? 0) < 10
+                                    ? "bg-amber-50/40 dark:bg-amber-950/20"
+                                    : ""
+                              }`}
+                            >
+                              <td className="p-2.5 font-semibold text-foreground">#{item.rowIndex} {item.sku || "未命名"}</td>
+                              <td className="p-2.5 text-muted-foreground">{item.input.secondaryCategory}</td>
+                              <td className="p-2.5 text-right font-bold text-primary tabular-nums">
+                                ¥{((item.displayTargetPriceRMB ?? item.input.targetPriceRMB) || 0).toFixed(0)}
+                              </td>
+                              <td className="p-2.5 text-right text-foreground tabular-nums">
+                                {item.result ? `¥${item.result.costs.commission.toFixed(2)} (${item.result.commissionRate}%)` : "-"}
+                              </td>
+                              <td className={`p-2.5 text-right font-extrabold tabular-nums ${getFinanceTextClass(item.netProfit)}`}>
+                                ¥{(item.netProfit ?? 0).toFixed(2)}
+                              </td>
+                              <td className={`p-2.5 text-right font-bold tabular-nums ${getFinanceTextClass(item.roi)}`}>
+                                {(item.roi ?? 0).toFixed(1)}%
+                              </td>
+                              <td className={`p-2.5 text-right font-bold tabular-nums ${getFinanceTextClass(item.profitMargin)}`}>
+                                {(item.profitMargin ?? 0).toFixed(1)}%
+                              </td>
+                              <td className="p-2.5 text-center">
+                                <span className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                                  item.riskLevel === "高"
+                                    ? "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                                    : item.riskLevel === "中"
+                                      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                      : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                                }`}>
+                                  {item.riskLevel}
+                                </span>
+                              </td>
+                              <td className="p-2.5 text-center tabular-nums">
+                                {item.availableChannelCount}{item.hasVolumetric ? " / 计抛" : ""}
+                              </td>
+                              <td className="max-w-[200px] truncate p-2.5 text-muted-foreground">
+                                {item.selectedChannel?.thirdParty} / {item.selectedChannel?.name}
+                              </td>
+                              <td className="p-2.5 text-right">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => handleLoadBatchRowToSingle(item)}
+                                >
+                                  载入单品精算
+                                </Button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {failedBatchResults.length > 0 && (
+                    <div className="mt-4">
+                      <div className="mb-2 text-xs font-bold text-red-700 dark:text-red-300">失败 / 无法核算行 ({failedBatchResults.length})</div>
+                      <div className="grid gap-2 md:grid-cols-2">
+                        {failedBatchResults.slice(0, 20).map((item) => (
+                          <div
+                            key={`failed-${item.rowIndex}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50/75 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+                          >
+                            <span>
+                              第 {item.rowIndex} 行{item.sku ? ` / ${item.sku}` : ""}：{item.errorReason}
+                              {item.suggestedPriceRMB && (
+                                <strong className="ml-2">建议售价 ≥ ¥{Math.ceil(item.suggestedPriceRMB)}</strong>
+                              )}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              onClick={() => handleLoadBatchRowToSingle(item)}
+                            >
+                              载入单品排查
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-border bg-card px-6 py-16 text-center shadow-panel">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-primary/25 bg-accent text-primary">
+                  <Layers className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <h2 className="mt-3 text-base font-bold text-foreground">尚未导入批量计算表</h2>
+                <p className="mt-1 max-w-md text-xs text-muted-foreground">
+                  先下载标准批量 CSV 模板填入商品 SKU、类目、长宽高重量与成本价，或直接上传您的 CSV / Excel 表格进行多商品联动测算。
+                </p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <label className="inline-flex cursor-pointer">
+                    <span className="inline-flex h-9 items-center gap-1.5 rounded-lg border-[1.5px] border-primary bg-primary px-4 text-xs font-semibold text-primary-foreground shadow-sm hover:bg-primary/90">
+                      <Upload className="h-4 w-4" aria-hidden="true" />
+                      <span>立即导入批量表格</span>
+                    </span>
+                    <input
+                      type="file"
+                      accept=".csv,.xlsx,.xls"
+                      className="hidden"
+                      onChange={handleBatchFileUpload}
+                      disabled={isBatchCalculating}
+                    />
+                  </label>
+                  <Button type="button" variant="outline" size="default" onClick={downloadBatchTemplate}>
+                    下载批量计算模板
+                  </Button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* 工作区 3：数据与费率中心 */}
+        {activeWorkspace === "data" && (
+          <section aria-label="数据与费率中心" className="grid gap-4 lg:grid-cols-2">
+            {/* 卡片 1：官网费率同步 */}
+            <div className="rounded-xl border border-border bg-card p-4 shadow-panel space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-extrabold text-foreground">1. Ozon 官方费率在线同步</h2>
+                  <p className="text-xs text-muted-foreground">一键抓取并更新最新官方佣金类目表与 OGL 官方物流费率。</p>
+                </div>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="compact"
+                  disabled={syncingOfficialRates || mappingDialogOpen}
+                  onClick={syncOfficialRates}
+                  className="gap-1.5"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingOfficialRates ? "animate-spin" : ""}`} aria-hidden="true" />
+                  <span>{syncingOfficialRates ? "正在同步…" : "获取最新官网费率"}</span>
+                </Button>
+              </div>
+              <div aria-live="polite" className="space-y-2">
+                {OFFICIAL_RATE_KINDS.map((kind) => {
+                  const status = officialRateStatus[kind];
+                  const origin = dataStatus.officialOrigins[kind];
+                  return (
+                    <div key={kind} className="rounded-lg border border-border bg-secondary/50 p-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-foreground">{OFFICIAL_RATE_LABELS[kind]}</span>
+                        <span className={status?.ok === false ? "font-semibold text-amber-700" : status?.ok ? "font-semibold text-profit-pos" : "text-muted-foreground"}>
+                          {status ? (status.ok ? status.message : "未更新，沿用原有费率") : syncingOfficialRates ? "等待处理" : origin ? "已从官网同步" : "当前本地数据"}
+                        </span>
+                      </div>
+                      {status?.ok === false && <p className="mt-1 text-[11px] text-amber-800">{status.message}</p>}
+                      {origin && (
+                        <a
+                          href={origin.articleUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-1 inline-block text-[11px] text-primary underline underline-offset-2"
+                        >
+                          官网来源 · 同步于 {new Date(origin.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}
+                        </a>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 卡片 2：表格导入、单品导出与模板下载 */}
+            <div className="rounded-xl border border-border bg-card p-4 shadow-panel space-y-3">
+              <div>
+                <h2 className="text-sm font-extrabold text-foreground">2. 本地费率导入与报告模板</h2>
+                <p className="text-xs text-muted-foreground">导入自定义佣金表、第三方/OGL 物流表，或下载标准化表格模板。</p>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="cursor-pointer">
+                  <div className="flex items-center justify-between rounded-lg border-[1.5px] border-slate-300 bg-card px-3 py-2 text-xs font-semibold text-foreground hover:border-primary hover:bg-accent/40 dark:border-slate-600">
+                    <span className="flex items-center gap-2"><Upload className="h-3.5 w-3.5 text-primary" />导入佣金表</span>
+                    <span className="text-[10px] text-muted-foreground">{commissionFileName || "CSV/XLSX"}</span>
+                  </div>
+                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" disabled={syncingOfficialRates} onChange={handleCommissionFileUpload} />
+                </label>
+
+                <label className="cursor-pointer">
+                  <div className="flex items-center justify-between rounded-lg border-[1.5px] border-slate-300 bg-card px-3 py-2 text-xs font-semibold text-foreground hover:border-primary hover:bg-accent/40 dark:border-slate-600">
+                    <span className="flex items-center gap-2"><Truck className="h-3.5 w-3.5 text-emerald-600" />导入物流表</span>
+                    <span className="text-[10px] text-muted-foreground">{shippingFileName || "第三方/OGL"}</span>
+                  </div>
+                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" disabled={syncingOfficialRates} onChange={handleShippingFileUpload} />
+                </label>
+
+                <label className="cursor-pointer">
+                  <div className="flex items-center justify-between rounded-lg border-[1.5px] border-slate-300 bg-card px-3 py-2 text-xs font-semibold text-foreground hover:border-primary hover:bg-accent/40 dark:border-slate-600">
+                    <span className="flex items-center gap-2"><Layers className="h-3.5 w-3.5 text-primary" />{isBatchCalculating ? "计算中…" : "导入批量计算表"}</span>
+                    <span className="text-[10px] text-muted-foreground">跳转批量</span>
+                  </div>
+                  <input type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={handleBatchFileUpload} disabled={isBatchCalculating} />
+                </label>
+
+                <Button type="button" variant="tint" size="default" onClick={handleExportSingleReport} className="justify-start gap-2">
+                  <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>导出当前单品精算报告 CSV</span>
+                </Button>
+              </div>
+
+              <div className="border-t border-border pt-3">
+                <div className="mb-2 text-xs font-bold text-muted-foreground">标准模板与参考费率文件</div>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" variant="outline" size="xs" onClick={downloadCommissionTemplate}>佣金表模板</Button>
+                  <Button type="button" variant="outline" size="xs" onClick={downloadShippingTemplate}>第三方物流表模板</Button>
+                  <Button type="button" variant="outline" size="xs" onClick={downloadBatchTemplate}>批量计算模板</Button>
+                  <a
+                    href="/data/OGL_2026-08-24.xlsx"
+                    download
+                    className="inline-flex h-7 items-center rounded-md border-[1.5px] border-slate-300 bg-card px-2.5 text-xs font-semibold text-foreground hover:border-primary hover:bg-accent dark:border-slate-600"
+                  >
+                    OGL 官方费率表 (2026-08-24)
+                  </a>
+                </div>
+              </div>
+            </div>
+
+            {/* 卡片 3：当前数据健康度与存储状态 */}
+            <div className="rounded-xl border border-border bg-card p-4 shadow-panel space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-extrabold text-foreground">3. 数据健康度与本地存储</h2>
+                <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                  dataStatus.storageError
+                    ? "bg-red-100 text-red-700"
+                    : dataStatus.usingDefaultData
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-emerald-100 text-emerald-700"
+                }`}>
+                  {dataStatus.storageError ? "存储异常" : dataStatus.usingDefaultData ? "内置样例数据" : "已持久化保存"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                <div className="rounded-lg border border-border bg-secondary/45 p-2.5">
+                  <div className="text-[11px] text-muted-foreground">数据口径</div>
+                  <div className="mt-0.5 font-bold text-foreground">{dataStatus.label}</div>
+                </div>
+                <div className="rounded-lg border border-border bg-secondary/45 p-2.5">
+                  <div className="text-[11px] text-muted-foreground">佣金类目数</div>
+                  <div className="mt-0.5 font-bold text-foreground tabular-nums">{dataStatus.commissionCategories}</div>
+                </div>
+                <div className="rounded-lg border border-border bg-secondary/45 p-2.5">
+                  <div className="text-[11px] text-muted-foreground">物流渠道数</div>
+                  <div className="mt-0.5 font-bold text-foreground tabular-nums">{dataStatus.shippingChannels}</div>
+                </div>
+                <div className="rounded-lg border border-border bg-secondary/45 p-2.5">
+                  <div className="text-[11px] text-muted-foreground">货值范围覆盖率</div>
+                  <div className="mt-0.5 font-bold text-foreground tabular-nums">{dataStatus.valueCoverage}%</div>
+                </div>
+                <div className="rounded-lg border border-border bg-secondary/45 p-2.5">
+                  <div className="text-[11px] text-muted-foreground">物流字段缺失</div>
+                  <div className="mt-0.5 font-bold text-foreground tabular-nums">{dataStatus.missingLogisticsFields}</div>
+                </div>
+                <div className="rounded-lg border border-border bg-secondary/45 p-2.5">
+                  <div className="text-[11px] text-muted-foreground">最近导入</div>
+                  <div className="mt-0.5 truncate font-semibold text-foreground">
+                    {dataStatus.shippingImportedAt
+                      ? new Date(dataStatus.shippingImportedAt).toLocaleString("zh-CN", { hour12: false })
+                      : dataStatus.commissionImportedAt
+                        ? new Date(dataStatus.commissionImportedAt).toLocaleString("zh-CN", { hour12: false })
+                        : "内置默认"}
+                  </div>
+                </div>
+              </div>
+              {dataStatus.storageError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {dataStatus.storageError}
+                </div>
+              )}
+            </div>
+
+            {/* 卡片 4：界面偏好与 JSON 配置备份 */}
+            <div className="rounded-xl border border-border bg-card p-4 shadow-panel space-y-3">
+              <div>
+                <h2 className="text-sm font-extrabold text-foreground">4. 显示偏好与配置备份</h2>
+                <p className="text-xs text-muted-foreground">切换盈亏配色习惯、明暗主题，或导出/恢复完整计算参数配置。</p>
+              </div>
+
+              <div className="space-y-2.5 rounded-xl border border-border bg-secondary/40 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-foreground">盈亏颜色习惯</div>
+                    <div className="text-[11px] text-muted-foreground">覆盖 KPI、六档定价、推荐方案、批量表等全部盈亏数值</div>
+                  </div>
+                  <div role="group" aria-label="盈亏颜色切换" className="seg-tray">
+                    <Button
+                      type="button"
+                      variant="segmented"
+                      size="xs"
+                      data-active={profitPalette === "intl"}
+                      onClick={() => setProfitPalette("intl")}
+                    >
+                      绿盈红亏
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="segmented"
+                      size="xs"
+                      data-active={profitPalette === "cn"}
+                      onClick={() => setProfitPalette("cn")}
+                    >
+                      红盈绿亏
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+                  <div>
+                    <div className="font-bold text-foreground">界面主题</div>
+                    <div className="text-[11px] text-muted-foreground">浅色 Ozon 现代风 / 夜间深海灰护眼模式</div>
+                  </div>
+                  <ThemeToggle />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button type="button" variant="outline" size="compact" onClick={() => exportConfig(input)}>
+                  导出配置 JSON
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="compact"
+                  onClick={() => jsonConfigInputRef.current?.click()}
+                >
+                  导入配置 JSON
+                </Button>
+                <input
+                  ref={jsonConfigInputRef}
+                  type="file"
+                  accept=".json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = (evt) => {
+                      try {
+                        const config = JSON.parse(evt.target?.result as string);
+                        if (config.input) {
+                          localStorage.setItem(STORAGE_KEY, config.input);
+                          window.location.reload();
+                        }
+                      } catch (err) {
+                        alert(`导入失败: ${err}`);
+                      }
+                    };
+                    reader.readAsText(file);
+                  }}
+                />
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
       
       {/* 🔹 CSV 列映射弹窗 */}
       {parsedCsvData && (
@@ -2737,6 +3107,44 @@ export default function Home() {
 // ─────────────────────────────────────────────────────────────
 // 🔹 多件装确认对话框组件
 // ─────────────────────────────────────────────────────────────
+function ChannelElectronicFee({ channel, value, onChange }: {
+  channel: ShippingChannel;
+  value: ShippingChannel["electronicFee"];
+  onChange: (value: ShippingChannel["electronicFee"]) => void;
+}) {
+  const confirmed = usesBackendShippingValue(channel);
+  return (
+    <details className="rounded-md border border-border bg-secondary px-2.5 py-1.5 text-xs">
+      <summary className="cursor-pointer py-0.5 font-medium">当前渠道电子服务费</summary>
+      <div className="mt-2 flex flex-wrap items-end gap-2">
+        <label className="min-w-0 space-y-1">
+          <span className="block">计费方式 · {channel.name}</span>
+          <select className="h-9 max-w-full rounded-md border border-input bg-card px-2"
+            value={typeof value === "object" ? "fixed" : value ?? "auto"}
+            onChange={(event) => {
+              const mode = event.target.value;
+              onChange(mode === "auto" ? undefined : mode === "fixed" ? { amountRUB: 0 }
+                : mode === "official" ? "official" : mode === "included" ? "included" : "none");
+            }}>
+            <option value="auto">{confirmed ? "按渠道规则自动核算" : "按渠道规则（电子费待确认）"}</option>
+            <option value="official">按 2%（每票 ₽15–200）</option>
+            <option value="included">已含在运输报价</option>
+            <option value="none">不适用电子服务费</option>
+            <option value="fixed">手填每票电子费</option>
+          </select>
+        </label>
+        {typeof value === "object" && (
+          <label className="space-y-1">
+            <span className="block">每票电子费（₽）</span>
+            <input type="number" min="0" step="0.01" className="h-9 w-28 rounded-md border border-input bg-card px-2"
+              value={value.amountRUB} onChange={(event) => onChange({ amountRUB: Math.max(0, event.target.valueAsNumber || 0) })} />
+          </label>
+        )}
+      </div>
+    </details>
+  );
+}
+
 function MultiItemConfirmDialog({
   open,
   initialInput,
@@ -2755,8 +3163,10 @@ function MultiItemConfirmDialog({
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/30" onClick={onCancel}>
       <div
-        className="mx-2 w-[480px] max-w-[calc(100vw-1rem)] rounded-xl border border-slate-200 bg-white shadow-2xl"
+        role="dialog" aria-modal="true" aria-label="多件装参数确认"
+        className="mx-2 max-h-[calc(100dvh-1rem)] w-[480px] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border border-border bg-card text-foreground shadow-2xl"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}
       >
         {/* 标题 */}
         <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
@@ -2771,7 +3181,7 @@ function MultiItemConfirmDialog({
 
         <div className="space-y-4 px-4 py-3">
           <p className="text-xs leading-relaxed text-amber-700 bg-amber-50 rounded-md p-2.5">
-            多件装模式下运费按总重计费再均摊，每件运费更低。请确认以下参数是否适用于多件装：
+            多件装先按整票货值、外箱和重量选择渠道，再分摊运费与进口税费。
           </p>
 
           {/* 多件装数量 */}
@@ -2779,6 +3189,7 @@ function MultiItemConfirmDialog({
             <label className="text-xs font-medium text-slate-700">多件装数量</label>
             <input
               type="number"
+              autoFocus
               min={1}
               max={100}
               step={1}
@@ -2786,8 +3197,32 @@ function MultiItemConfirmDialog({
               onChange={(e) => onFormChange({ ...initialInput, multiItemCount: Math.max(1, parseInt(e.target.value) || 1) })}
               className="h-8 w-full rounded-md border border-slate-200 px-2.5 text-sm focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-100"
             />
-            <p className="text-[10px] text-slate-500">客户单次购买多件时，运费可按总重计费再均摊，每件运费更低。</p>
           </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {([["length", "整箱长（cm）"], ["width", "整箱宽（cm）"], ["height", "整箱高（cm）"], ["weight", "整箱重（g）"]] as const).map(([key, label]) => (
+              <label className="space-y-1 text-xs" key={key}>
+                <span>{label}</span>
+                <input type="number" min="0.01" step="0.01" value={initialInput.multiItemParcel?.[key] ?? ""}
+                  className="h-8 w-full rounded-md border border-border bg-background px-2 text-sm"
+                  onChange={(event) => {
+                    const value = event.target.valueAsNumber;
+                    onFormChange({ ...initialInput, multiItemParcel: { ...initialInput.multiItemParcel, [key]: Number.isFinite(value) && value > 0 ? value : undefined } });
+                  }} />
+              </label>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">未填完整时，尺寸按商品短边叠放估算，重量按单件实重乘数量估算。</p>
+          {(initialInput.importVat?.dutyMode === "manual" || initialInput.importVat?.customsDutyRMB !== undefined) && (
+            <label className="block space-y-1 text-xs">
+              <span>整票手填关税（¥，免税填 0）</span>
+              <input type="number" min="0" step="0.01" className="h-8 w-full rounded-md border border-border bg-background px-2 text-sm"
+                value={initialInput.multiItemParcel?.customsDutyRMB ?? ""}
+                onChange={(event) => {
+                  const value = event.target.valueAsNumber;
+                  onFormChange({ ...initialInput, multiItemParcel: { ...initialInput.multiItemParcel, customsDutyRMB: Number.isFinite(value) && value >= 0 ? value : undefined } });
+                }} />
+            </label>
+          )}
 
           <div className="h-px bg-slate-100" />
 

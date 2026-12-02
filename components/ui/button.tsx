@@ -9,21 +9,24 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground hover:bg-primary/90",
+        default:
+          "border border-primary/80 bg-primary text-primary-foreground shadow-sm font-semibold hover:bg-primary/90",
         destructive:
-          "bg-destructive text-destructive-foreground hover:bg-destructive/90",
+          "border border-destructive/80 bg-destructive text-destructive-foreground shadow-sm font-semibold hover:bg-destructive/90",
         outline:
-          "border border-input bg-card text-foreground hover:border-primary/40 hover:bg-accent hover:text-accent-foreground",
+          "border-[1.5px] border-slate-400/80 dark:border-slate-500 bg-card text-foreground shadow-xs font-semibold hover:border-primary hover:bg-accent hover:text-primary",
         secondary:
-          "bg-secondary text-secondary-foreground hover:bg-secondary/80",
+          "border border-border bg-secondary text-secondary-foreground font-semibold hover:bg-secondary/80",
+        tint:
+          "border-[1.5px] border-primary/40 bg-accent text-primary shadow-xs font-semibold hover:bg-primary/15",
         ghost: "hover:bg-accent hover:text-accent-foreground",
         link: "text-primary underline-offset-4 hover:underline",
         segmented:
-          "border border-input bg-card text-muted-foreground hover:bg-secondary data-[active=true]:border-primary data-[active=true]:bg-primary data-[active=true]:text-primary-foreground",
+          "border border-transparent bg-transparent text-muted-foreground font-semibold hover:bg-card/80 hover:text-foreground data-[active=true]:border-primary/80 data-[active=true]:bg-primary data-[active=true]:text-primary-foreground data-[active=true]:shadow-sm",
         successSoft:
-          "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100",
+          "border-[1.5px] border-emerald-300 bg-emerald-50 text-emerald-700 font-semibold hover:bg-emerald-100",
         dangerSoft:
-          "border border-red-200 bg-red-50 text-red-700 hover:bg-red-100",
+          "border-[1.5px] border-red-300 bg-red-50 text-red-700 font-semibold hover:bg-red-100",
       },
       size: {
         default: "h-10 px-4 py-2",

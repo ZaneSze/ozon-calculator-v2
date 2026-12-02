@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { PricingOption, PricingRecommendations } from "@/lib/pricing-recommendations";
 import { explainPricingChoice, PRICING_PREFERENCES, type PricingCard, type PricingPreference } from "@/lib/pricing-option-summary";
+import { getProfitTextClass } from "@/lib/profit-color";
 
 export const PRICING_RECOMMENDATION_ID = "smart-pricing-recommendation";
 
@@ -13,10 +14,10 @@ const percent = (value: number) => `${value.toFixed(2)}%`;
 function OptionTag({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "good" | "warning" }) {
   const colors = {
     neutral: "border-border bg-card text-foreground",
-    good: "border-emerald-200 bg-emerald-50 text-emerald-900",
+    good: "border-emerald-200 bg-profit-pos-soft text-profit-pos",
     warning: "border-amber-200 bg-amber-50 text-amber-900",
   };
-  return <span className={`rounded border px-1.5 py-0.5 tabular-nums ${colors[tone]}`}>{children}</span>;
+  return <span className={`rounded-md border px-1.5 py-0.5 font-medium tabular-nums ${colors[tone]}`}>{children}</span>;
 }
 
 function PriceResult({ option, showMargin = true }: { option: PricingOption; showMargin?: boolean }) {
@@ -24,8 +25,8 @@ function PriceResult({ option, showMargin = true }: { option: PricingOption; sho
     <>
       <p className="break-words font-medium text-foreground">{option.channelName}</p>
       <p className="mt-1 tabular-nums">
-        物流 {yuan(option.shippingFee)} · 净利 {yuan(option.netProfit)}
-        {showMargin && <> · 利润率 {percent(option.profitMargin)}</>}
+        物流 {yuan(option.shippingFee)} · 净利 <span className={`font-semibold ${getProfitTextClass(option.netProfit)}`}>{yuan(option.netProfit)}</span>
+        {showMargin && <> · 利润率 <span className={`font-semibold ${getProfitTextClass(option.profitMargin)}`}>{percent(option.profitMargin)}</span></>}
       </p>
       {option.oglServiceFee > 0 && (
         <p className="mt-0.5 tabular-nums text-muted-foreground">
@@ -36,10 +37,11 @@ function PriceResult({ option, showMargin = true }: { option: PricingOption; sho
   );
 }
 
-export function PricingRecommendationPanel({ recommendations, options, preference, onPreferenceChange, emptyMessage, onApply }: {
+export function PricingRecommendationPanel({ recommendations, options, preference, afterSalesAdjusted, onPreferenceChange, emptyMessage, onApply }: {
   recommendations: PricingRecommendations | null;
   options: PricingCard[];
   preference: PricingPreference;
+  afterSalesAdjusted?: boolean;
   onPreferenceChange: (preference: PricingPreference) => void;
   emptyMessage: string;
   onApply: (priceRMB: number, channelId: string) => void;
@@ -53,7 +55,7 @@ export function PricingRecommendationPanel({ recommendations, options, preferenc
         <CardTitle className="text-base font-bold">智能定价推荐</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2 px-4 pb-4 text-xs">
-        <div aria-label="定价推荐偏好" role="group" className="flex flex-wrap gap-1.5">
+        <div aria-label="定价推荐偏好" role="group" className="seg-tray flex flex-wrap gap-1">
           {(Object.keys(PRICING_PREFERENCES) as PricingPreference[]).map((key) => (
             <Button key={key} type="button" variant="segmented" size="xs" data-active={preference === key}
               aria-pressed={preference === key} onClick={() => onPreferenceChange(key)}>
@@ -64,7 +66,7 @@ export function PricingRecommendationPanel({ recommendations, options, preferenc
         {!recommendations ? <p className="text-muted-foreground">{emptyMessage}</p> : (
           <>
             <p className="text-muted-foreground">
-              目标利润率 <strong className="text-foreground">{percent(targetMargin ?? 20)}</strong>
+              {afterSalesAdjusted ? "售后调整目标利润率" : "目标利润率"} <strong className="text-foreground">{percent(targetMargin ?? 20)}</strong>
               {current && <> · 当前售价 <strong className="text-foreground">{yuan(current.priceRMB)}</strong> · 净利 {yuan(current.netProfit)} · 利润率 <strong className="text-foreground">{percent(current.profitMargin)}</strong></>}
               。采纳后才更新售价和计算物流。
             </p>
