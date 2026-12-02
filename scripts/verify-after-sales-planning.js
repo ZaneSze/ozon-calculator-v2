@@ -1,8 +1,10 @@
 const assert = require("node:assert/strict");
 const { loadTsModule } = require("./ts-module-loader");
 
-const { DEFAULT_AFTER_SALES, afterSalesLossLine, estimateAfterSales, getAfterSalesIssue, getWhdPriceIssue, requiresWhdWarehouse } = loadTsModule("lib/after-sales.ts");
-const { calculateWhdResale, estimateWhdDisposalRUB, getWhdResaleIssue } = loadTsModule("lib/whd-resale.ts");
+const { DEFAULT_AFTER_SALES, afterSalesLossLine, estimateAfterSales, fillAfterSalesDetailExample,
+  getAfterSalesIssue, getWhdPriceIssue, requiresWhdWarehouse, suggestAfterSalesLossRMB } = loadTsModule("lib/after-sales.ts");
+const { calculateWhdResale, estimateWhdDisposalRUB, estimateWhdGeneralLogisticsRUB,
+  estimateWhdStorageRUB, getWhdEstimateVolumeLiters, getWhdResaleIssue } = loadTsModule("lib/whd-resale.ts");
 
 function near(actual, expected, label) {
   assert.ok(Math.abs(actual - expected) < 1e-8, `${label}: ${actual} != ${expected}`);
@@ -27,6 +29,16 @@ near(overall.netProfit, 13.7, "总体净利润按发生概率加权");
 near(overall.expectedRevenue, 108, "利润率分母保留首次正常签收成交额");
 assert.deepEqual(Array.from(estimateAfterSales({ ...DEFAULT_AFTER_SALES, overallScenarioRates: { high: 28 } }, costs, 120, 25)
   .overallScenarios, ({ rate }) => rate), [5, 10, 28]);
+
+const example = fillAfterSalesDetailExample({ mode: "detailed", refused: { rate: 0, handling: "destroy" } });
+assert.equal(example.cancelled.rate, 2);
+assert.equal(example.refused.rate, 0, "显式 0% 和已选处理方式不被示例覆盖");
+assert.equal(example.refused.handling, "destroy");
+assert.equal(example.returned.rate, 5);
+const signedCosts = { purchase: 39, domesticShipping: 4, packaging: 1, fbpWarehouse: 1,
+  internationalShipping: 18, oglServiceFee: 3, importVat: 15, importDuty: 5, cpcCost: 2, commission: 50 };
+near(suggestAfterSalesLossRMB(signedCosts, false, 10), overall.caseLosses[0].lossPerOrder, "手填建议与自动无回收情景一致");
+near(suggestAfterSalesLossRMB(signedCosts, true, 10), 2, "发货前取消建议只含已估 CPC");
 
 const detailed = { mode: "detailed",
   cancelled: { rate: 5, localCostRMB: 4 },
@@ -67,6 +79,22 @@ assert.match(getWhdResaleIssue({ resaleRate: 40, reverseLogisticsRUB: 70 }, 500)
 assert.equal(estimateWhdDisposalRUB(200), 25);
 assert.equal(estimateWhdDisposalRUB(2500), 62.5);
 assert.equal(estimateWhdDisposalRUB(9000), 125);
+assert.equal(estimateWhdDisposalRUB(200, true), 75);
+assert.equal(estimateWhdDisposalRUB(2500, true), 187.5);
+assert.equal(estimateWhdDisposalRUB(9000, true), 375);
+assert.equal(estimateWhdGeneralLogisticsRUB(getWhdEstimateVolumeLiters(10, 5, 4)), 56);
+assert.equal(estimateWhdGeneralLogisticsRUB(0.20000000000000007), 56, "体积边界允许浮点尾差");
+assert.equal(estimateWhdGeneralLogisticsRUB(0.201), 63);
+assert.equal(estimateWhdGeneralLogisticsRUB(0.96), 67);
+assert.equal(estimateWhdGeneralLogisticsRUB(3.001), 78);
+assert.equal(estimateWhdGeneralLogisticsRUB(800), 1891);
+assert.equal(estimateWhdGeneralLogisticsRUB(800.001), 2232);
+assert.equal(estimateWhdGeneralLogisticsRUB(getWhdEstimateVolumeLiters(10, 0, 4)), undefined);
+near(estimateWhdStorageRUB(0.96, 2.5, 10, 15), 12, "按实际体积和超免费期天数计算");
+near(estimateWhdStorageRUB(0.96, 2.5, 30, 10), 0, "免费期内不计仓储");
+near(estimateWhdStorageRUB(0.96, .14, 90, 120), 4.032, "轮胎仓储按适用费率");
+assert.equal(estimateWhdStorageRUB(0.96, 2.5, undefined, 120), undefined, "未查明免费期时不自动生成建议");
+assert.equal(estimateWhdStorageRUB(0.96, 2.5, 10, 121), undefined, "不超过 120 天");
 for (const [rate, expected] of [[0, -100], [40, 204], [100, 660]]) {
   const result = calculateWhdResale({ ...whd, resaleRate: rate }, 10, 500);
   near(result.netRecoveryRUB, expected, `WHD ${rate}% 再售，逆向入仓只扣一次`);

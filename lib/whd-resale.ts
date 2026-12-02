@@ -1,10 +1,48 @@
-import { normalizeRubPerCny } from "./currency";
+import { compareCurrencyAmount, normalizeRubPerCny } from "./currency";
 
 export const WHD_RETURNS_RULES_URL = "https://global-help.ozonru.cn/zh/commissions/ozon-fees/returns-expenses?region=CHN";
 export const WHD_COMMISSION_TABLE_URL = "https://cdn.ozone.ru/s3/ozon-disk-api/global-education/ru/commissions/ozon-fees/comissions/China_WHD_06_05_2026_1777031658.xlsx";
 export const WHD_LOGISTICS_TABLE_URL = "https://cdn.ozone.ru/s3/ozon-disk-api/Partner_Delivery/Logistics_06_04_2026_1774594690.xlsx";
+export const WHD_FREE_STORAGE_TABLE_URL = "https://cdn.ozone.ru/s3/ozon-disk-api/Partner_Delivery/terms_of_placement_01_03_2026_1773823956.xlsx";
+export const WHD_NONSTANDARD_TABLE_URL = "https://cdn.ozone.ru/s3/ozon-disk-api/global-education/zh/commissions/ozon-fees/returns-expenses/non_standard_items_CHN_1779443737.xlsx";
 export const WHD_RESALE_VAT_RATE = 22;
 export const WHD_OZON_DELIVERY_RUB = 25;
+export const WHD_PARTNER_DELIVERY_CAP_BEFORE_VAT_RUB = 25;
+export const WHD_MAX_STORAGE_DAYS = 120;
+export const WHD_STORAGE_RATES_RUB = [
+  { id: "regular", label: "普通商品", rate: 2.5 },
+  { id: "oversize", label: "超大货物", rate: 0.1 },
+  { id: "flammable", label: "易燃商品", rate: 0.6 },
+  { id: "tire", label: "轮胎仓库商品", rate: 0.14 },
+] as const;
+
+// Ozon WHD 通用含税物流工作表。合并连续同价档，按最大体积查价。费率生效于 2026-05-06。
+const WHD_GENERAL_LOGISTICS_RUB = [
+  [0.2, 56], [0.4, 63], [1, 67], [1.25, 71], [3, 74], [4, 78],
+  [6, 89], [8, 99], [10, 100], [13, 102], [14, 106], [15, 111],
+  [17, 119], [20, 131], [25, 143], [30, 162], [35, 177], [40, 195],
+  [45, 209], [50, 228], [60, 244], [70, 279], [80, 299], [90, 344],
+  [100, 371], [125, 436], [150, 503], [175, 578], [200, 692],
+  [400, 1026], [600, 1457], [800, 1891], [Infinity, 2232],
+] as const;
+
+export function getWhdEstimateVolumeLiters(length: number, width: number, height: number) {
+  if (![length, width, height].every((value) => Number.isFinite(value) && value > 0)) return undefined;
+  const liters = length * width * height / 1000;
+  return Number.isFinite(liters) && liters > 0 ? liters : undefined;
+}
+
+export function estimateWhdGeneralLogisticsRUB(liters?: number) {
+  if (liters === undefined || !Number.isFinite(liters) || liters <= 0) return undefined;
+  return WHD_GENERAL_LOGISTICS_RUB.find(([upper]) => compareCurrencyAmount(liters, upper) <= 0)?.[1];
+}
+
+export function estimateWhdStorageRUB(liters: number | undefined, rate: number, freeDays: number | undefined, storedDays: number | undefined) {
+  if (liters === undefined || !Number.isFinite(liters) || liters <= 0 || !validAmount(rate)) return undefined;
+  if (!validAmount(freeDays) || !validAmount(storedDays) || !Number.isInteger(freeDays) || !Number.isInteger(storedDays)
+    || storedDays > WHD_MAX_STORAGE_DAYS) return undefined;
+  return liters * rate * Math.max(0, storedDays - freeDays);
+}
 
 export interface WhdResaleSettings {
   resaleRate?: number;
@@ -21,7 +59,7 @@ export interface WhdResaleSettings {
   sellerPriceRUB?: number;
 }
 
-function validAmount(value?: number) {
+function validAmount(value?: number): value is number {
   return value !== undefined && Number.isFinite(value) && value >= 0;
 }
 
@@ -30,9 +68,10 @@ export function getWhdResaleRate(settings?: WhdResaleSettings) {
   return settings?.resaleRate ?? ((settings?.salePriceRUB ?? 0) > 0 ? 100 : 0);
 }
 
-export function estimateWhdDisposalRUB(itemWeightGrams?: number) {
+export function estimateWhdDisposalRUB(itemWeightGrams?: number, special = false) {
   if (!itemWeightGrams || !Number.isFinite(itemWeightGrams) || itemWeightGrams < 0) return undefined;
-  return Math.min(125, Math.max(1, itemWeightGrams / 1000) * 25);
+  const rate = special ? 75 : 25;
+  return Math.min(rate * 5, Math.max(1, itemWeightGrams / 1000) * rate);
 }
 
 export function getWhdResaleIssue(settings: WhdResaleSettings = {}, itemWeightGrams?: number): string | null {

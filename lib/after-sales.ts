@@ -1,5 +1,6 @@
 import { calculateWhdResale, getWhdResaleIssue, type WhdResaleSettings } from "./whd-resale";
 import { compareCurrencyAmount } from "./currency";
+import type { CalculationResult } from "./types";
 
 export type AfterSalesHandling = "estimate" | "destroy" | "local-resale" | "manual";
 
@@ -33,6 +34,18 @@ export const AFTER_SALES_SCENARIOS = [
   { id: "high", label: "高", rate: 20 },
 ] as const;
 export const DEFAULT_AFTER_SALES: AfterSalesSettings = { mode: "overall", overall: { rate: 10, handling: "estimate" } };
+
+// 用于演示互斥事件的录入方式，并使三项合计与总体 10% 基准一致。
+export const AFTER_SALES_DETAIL_EXAMPLE = { cancelled: 2, refused: 3, returned: 5 } as const;
+
+export function fillAfterSalesDetailExample(settings: AfterSalesSettings): AfterSalesSettings {
+  return {
+    ...settings,
+    cancelled: { ...settings.cancelled, rate: settings.cancelled?.rate ?? AFTER_SALES_DETAIL_EXAMPLE.cancelled, handling: settings.cancelled?.handling ?? "estimate" },
+    refused: { ...settings.refused, rate: settings.refused?.rate ?? AFTER_SALES_DETAIL_EXAMPLE.refused, handling: settings.refused?.handling ?? "estimate" },
+    returned: { ...settings.returned, rate: settings.returned?.rate ?? AFTER_SALES_DETAIL_EXAMPLE.returned, handling: settings.returned?.handling ?? "estimate" },
+  };
+}
 
 interface PriceLine { rate: number; fixed: number }
 interface LossInputs {
@@ -185,6 +198,19 @@ export function estimateAfterSales(settings: AfterSalesSettings, costs: LossInpu
   });
   return { expectedLoss, expectedRevenue, netProfit, profitMargin: expectedRevenue > 0 ? netProfit / expectedRevenue * 100 : 0, whdResales,
     caseLosses, overallScenarios };
+}
+
+export function suggestAfterSalesLossRMB(costs: CalculationResult["costs"], cancelled: boolean, rubPerCny: number) {
+  const scenario: AfterSalesCase = { rate: 100, handling: "estimate" };
+  const settings: AfterSalesSettings = cancelled ? { mode: "detailed", cancelled: scenario } : { mode: "overall", overall: scenario };
+  return afterSalesLossLine(settings, {
+    rubPerCny,
+    productAndPacking: costs.purchase + costs.domesticShipping + costs.packaging + (costs.fbpWarehouse ?? 0),
+    shipping: costs.internationalShipping,
+    advertising: { rate: 0, fixed: costs.cpcCost },
+    importTax: { rate: 0, fixed: (costs.importVat ?? 0) + (costs.importDuty ?? 0) },
+    logisticsService: { rate: 0, fixed: costs.oglServiceFee ?? 0 },
+  }).loss.fixed;
 }
 
 export type AfterSalesEstimate = ReturnType<typeof estimateAfterSales>;

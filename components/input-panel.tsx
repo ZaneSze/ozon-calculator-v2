@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { useDataHub } from "@/lib/data-hub-context";
-import { CalculationInput, ShippingChannel } from "@/lib/types";
+import { CalculationInput, CalculationResult, ShippingChannel } from "@/lib/types";
 import { OzonPriceSettings } from "@/components/ozon-price-settings";
 import { ListingFeeOptions } from "@/components/listing-fee-options";
 import { AfterSalesOptions } from "@/components/after-sales-options";
@@ -66,6 +66,8 @@ interface InputPanelProps {
   onApplyTwentyPercent: () => void;
   onOpenPricingRecommendations: () => void;
   onReset?: () => void; // 一键重置回调
+  afterSalesCosts?: CalculationResult["costs"];
+  afterSalesSentLossReady?: boolean;
   // 广告风控数据
   adRiskControl?: {
     breakEvenACOS: number;
@@ -218,7 +220,7 @@ function Section({
   );
 }
 
-export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, onOpenPricingRecommendations, onReset, adRiskControl, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
+export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, onOpenPricingRecommendations, onReset, adRiskControl, afterSalesCosts, afterSalesSentLossReady, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
   const { getCategories } = useDataHub();
   const categories = useMemo(() => getCategories(), [getCategories]);
   const [categorySearch, setCategorySearch] = useState("");
@@ -947,7 +949,8 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
             </div>
           </div>
 
-          <AfterSalesOptions input={input} onChange={(settings) => updateField("afterSales", settings)} />
+          <AfterSalesOptions input={input} costs={afterSalesCosts} sentLossReady={afterSalesSentLossReady}
+            onChange={(settings) => updateField("afterSales", settings)} />
         </div>
       </Section>
 
