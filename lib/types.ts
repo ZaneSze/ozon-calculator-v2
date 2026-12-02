@@ -1,6 +1,6 @@
 import type { ValueLimitCurrency } from "./currency";
 import type { PricingSettings } from "./ozon-pricing";
-import type { ImportVatSettings } from "./import-vat";
+import type { ImportCustomsBreakdown, ImportVatSettings } from "./import-vat";
 import type { ExchangeRateMode, ExchangeRates } from "./exchange-rates";
 import type { OfficialRateOrigin } from "./official-rate-types";
 
@@ -166,6 +166,7 @@ export interface CalculationResult {
     internationalShipping: number;
     oglServiceFee?: number; // OGL物流平台电子服务费，人民币
     importVat?: number; // Ozon 代扣进口增值税，人民币
+    importDuty?: number; // 仅卖家承担的关税计入成本
     commission: number;
     cpaCost: number;
     cpcCost: number;
@@ -201,6 +202,7 @@ export interface CalculationResult {
   
   // 物流推荐
   recommendedShipping: ShippingChannel | null;
+  importCustoms?: ImportCustomsBreakdown;
   shippingAlternatives: ShippingChannel[];
   
   // 警告和提示

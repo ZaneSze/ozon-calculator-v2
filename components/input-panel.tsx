@@ -25,8 +25,9 @@ import { OzonPriceSettings } from "@/components/ozon-price-settings";
 import { isProfitMarginBelowThreshold } from "@/lib/profit-threshold";
 import { WeightWithKg } from "@/components/weight-with-kg";
 import { calculateOriginalPrice, normalizePromotionDiscount } from "@/lib/calculator";
-import { calculateImportVat, IMPORT_VAT_START, type ImportVatSettings } from "@/lib/import-vat";
+import { calculateImportVat, compareVatThreshold, CUSTOMS_POLICY_SOURCES, DUTY_FREE_EUR, IMPORT_VAT_START, importTaxPendingMessage, resolveCustomsDutyMode, type ImportVatSettings } from "@/lib/import-vat";
 import { convertCurrency, type Currency, type ExchangeRates } from "@/lib/exchange-rates";
+import { getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny } from "@/lib/currency";
 
 /**
  * 🔹 全局汇率转换准则 (Exchange Rate Conversion Rules)
@@ -1303,7 +1304,7 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
               <div>
                 <Label className="text-xs font-medium">其他税务模拟</Label>
                 <div className={`text-[10px] mt-0.5 ${input.taxEnabled ? "text-emerald-700" : "text-muted-foreground"}`}>
-                  {input.taxEnabled ? "已开启：额外计入下列模拟税费" : "已关闭：Ozon 进口增值税按上方设置独立计入"}
+                  {input.taxEnabled ? "已开启：额外计入下列模拟税费" : "已关闭：俄罗斯进口税费按上方设置独立计入"}
                 </div>
               </div>
               <button
@@ -1362,68 +1363,169 @@ function ImportVatFields({ input, onChange, onOpenExchangeRates }: {
 }) {
   const settings = input.importVat;
   const enabled = settings?.enabled ?? false;
-  const band = settings?.valueBand ?? "upTo200";
-  const { basis } = calculateImportVat(input, input.targetPriceRMB);
-  const eurValue = convertCurrency(input.targetPriceRMB, "CNY", "EUR", {
-    rubPerCny: input.exchangeRate,
-    rubPerEur: settings?.rubPerEur,
-  });
+  const band = settings?.valueBand ?? "auto";
+  const regime = settings?.regime ?? "planned2027";
+  const dutyMode = resolveCustomsDutyMode(settings);
+  const dutyPayer = settings?.dutyPayer ?? "buyer";
+  const quote = calculateImportVat({
+    ...input,
+    exchangeRate: getRiskAdjustedRubPerCny(input.exchangeRate, input.exchangeRateBuffer),
+  }, getRiskAdjustedRevenueRMB(input.targetPriceRMB, input.exchangeRateBuffer));
   const patch = (changes: Partial<ImportVatSettings>) => onChange({ ...settings, ...changes });
+  const optionalAmount = (value: number) => Number.isFinite(value) && value >= 0 ? value : undefined;
+  const customsWeight = optionalAmount(settings?.customsWeightGrams ?? NaN) ?? Math.max(0, input.weight);
+  const mismatchedBand = quote.regime === "planned2027" && band !== "auto" && quote.goodsValueEUR !== undefined
+    && (compareVatThreshold(quote.goodsValueEUR, DUTY_FREE_EUR) > 0) !== (band === "over200");
 
   return (
     <div className="space-y-2 rounded-lg border border-border bg-secondary p-2.5">
       <div className="flex items-center justify-between gap-2">
-        <Label htmlFor="ozon-import-vat" className="text-xs font-semibold">Ozon 进口增值税（22%）</Label>
+        <Label htmlFor="ozon-import-vat" className="text-xs font-semibold">俄罗斯跨境直购进口税费</Label>
         <Switch id="ozon-import-vat" checked={enabled} onCheckedChange={(checked) => patch({ enabled: checked })} />
       </div>
-      <p className="rounded-md bg-amber-50 px-2 py-1 text-xs leading-relaxed text-amber-900">
-        生效日期 {IMPORT_VAT_START}。开启后默认按新税期测算。复盘旧订单时，核对付款或清关日期。
-      </p>
       {enabled && (
         <div className="space-y-2">
           <div className="min-w-0 space-y-1">
-            <Label htmlFor="ozon-vat-value-band" className="text-xs">计税货值</Label>
-            <Select value={band} onValueChange={(value: NonNullable<ImportVatSettings["valueBand"]>) => patch({ valueBand: value })}>
-              <SelectTrigger id="ozon-vat-value-band" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+            <Label htmlFor="ozon-vat-regime" className="text-xs">政策情景</Label>
+            <Select value={regime} onValueChange={(value: NonNullable<ImportVatSettings["regime"]>) => patch({ regime: value })}>
+              <SelectTrigger id="ozon-vat-regime" className="h-8 text-xs"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="upTo200">不超过 €200（含）</SelectItem>
-                <SelectItem value="over200">超过 €200</SelectItem>
-                <SelectItem value="auto">按成交价和汇率自动判断</SelectItem>
+                <SelectItem value="planned2027">2027 新规试算</SelectItem>
+                <SelectItem value="legacy">旧规（个人邮包）</SelectItem>
               </SelectContent>
             </Select>
           </div>
-          {band === "auto" && (
-            <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
-              <span className="text-muted-foreground">
-                {eurValue === undefined ? "待估：缺少欧元汇率" : `成交价约 €${eurValue.toFixed(2)}`}
-              </span>
-              {eurValue !== undefined && <span className="text-muted-foreground">{basis === "customs" ? "超过 €200" : "€200 及以下"}</span>}
+          {regime === "planned2027" ? (
+            <p className="rounded-md bg-amber-50 px-2 py-1 text-xs leading-relaxed text-amber-900">
+              俄罗斯新规最早于 {IMPORT_VAT_START} 实施，取决于欧亚经济联盟议定书生效。当前按试算生效日 {quote.effectiveOn} 测算。
+            </p>
+          ) : (
+            <p className="text-xs leading-relaxed text-muted-foreground">本情景不计 2027 年跨境电商进口 VAT。</p>
+          )}
+          {quote.regime === "planned2027" && (
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor="ozon-vat-value-band" className="text-xs">计税货值</Label>
+              <Select value={band} onValueChange={(value: NonNullable<ImportVatSettings["valueBand"]>) => patch({ valueBand: value })}>
+                <SelectTrigger id="ozon-vat-value-band" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="upTo200">不超过 €200（含）</SelectItem>
+                  <SelectItem value="over200">超过 €200</SelectItem>
+                  <SelectItem value="auto">按申报货值或成交价自动判断</SelectItem>
+                </SelectContent>
+              </Select>
+            {mismatchedBand && <p className="text-xs text-amber-900">手选档位与估算货值不同。请核对申报货值，或改用自动判断。</p>}
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor="ozon-duty-mode" className="text-xs">关税金额</Label>
+              <Select value={dutyMode} onValueChange={(value: NonNullable<ImportVatSettings["dutyMode"]>) => patch({ dutyMode: value })}>
+                <SelectTrigger id="ozon-duty-mode" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">按规则估算</SelectItem>
+                  <SelectItem value="manual">手填应缴金额</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor="ozon-duty-payer" className="text-xs">关税承担方</Label>
+              <Select value={dutyPayer} onValueChange={(value: NonNullable<ImportVatSettings["dutyPayer"]>) => patch({ dutyPayer: value })}>
+                <SelectTrigger id="ozon-duty-payer" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="buyer">买家承担</SelectItem>
+                  <SelectItem value="seller">卖家承担</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          {dutyMode === "manual" && (
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor="ozon-vat-duty" className="text-xs">应付进口关税（人民币）</Label>
+              <Input id="ozon-vat-duty" type="number" min="0" step="0.01" value={settings?.customsDutyRMB ?? ""}
+                onChange={(event) => patch({ customsDutyRMB: optionalAmount(event.target.valueAsNumber) })}
+                placeholder="免税填 0，其他按申报金额填写" className="h-8" />
+            </div>
+          )}
+          <details className="rounded-md border border-border bg-card px-2 py-1.5 text-xs">
+            <summary className="cursor-pointer font-medium">申报货值、海关汇率与日期</summary>
+            <div className="mt-2 space-y-2">
+              <div className="min-w-0 space-y-1">
+                <Label htmlFor="ozon-vat-customs-value" className="text-xs">实际申报货值（EUR，可选）</Label>
+                <Input id="ozon-vat-customs-value" type="number" min="0" step="0.01" value={settings?.customsValueEUR ?? ""}
+                  onChange={(event) => patch({ customsValueEUR: optionalAmount(event.target.valueAsNumber), valueBand: "auto" })}
+                  placeholder="留空按优惠后的成交价估算" className="h-8" />
+                <p className="text-muted-foreground">超过 €200 时，凭证单列 VAT 的，申报货值不含该 VAT。填入申报货值后按其自动判断。</p>
+              </div>
+              <div className="min-w-0 space-y-1">
+                <Label htmlFor="ozon-vat-customs-eur" className="text-xs">报关日俄央行汇率（1 EUR = ? RUB，可选）</Label>
+                <Input id="ozon-vat-customs-eur" type="number" step="any" min="0" value={settings?.customsRubPerEur ?? ""}
+                  onChange={(event) => patch({ customsRubPerEur: optionalAmount(event.target.valueAsNumber) || undefined })}
+                  placeholder="留空使用当前欧元参考汇率" className="h-8" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <Label htmlFor="ozon-vat-customs-weight" className="text-xs">申报整票重量（克，可选）</Label>
+                <Input id="ozon-vat-customs-weight" type="number" min="0" step="any" value={settings?.customsWeightGrams ?? ""}
+                  onChange={(event) => patch({ customsWeightGrams: optionalAmount(event.target.valueAsNumber) })}
+                  placeholder="留空使用商品实重" className="h-8" />
+                <p className="text-muted-foreground">含不可分离的零售包装。留空时按实重估算，组合装按件数合计。</p>
+              </div>
+              {regime === "planned2027" && (
+                <>
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ozon-vat-effective-on" className="text-xs">试算生效日期（可选）</Label>
+                    <Input id="ozon-vat-effective-on" type="date" min={IMPORT_VAT_START} value={settings?.effectiveOn ?? ""}
+                      onChange={(event) => patch({ effectiveOn: event.target.value || undefined })} className="h-8 min-w-0" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ozon-vat-ordered-on" className="text-xs">买家下单日期（留空按付款日）</Label>
+                    <Input id="ozon-vat-ordered-on" type="date" value={settings?.orderedOn ?? ""}
+                      onChange={(event) => patch({ orderedOn: event.target.value || undefined })} className="h-8 min-w-0" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ozon-vat-paid-on" className="text-xs">买家付款日期（留空按新规试算）</Label>
+                    <Input id="ozon-vat-paid-on" type="date" value={settings?.paidOn ?? ""}
+                      onChange={(event) => patch({ paidOn: event.target.value || undefined })} className="h-8 min-w-0" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ozon-vat-clearance-on" className="text-xs">报关登记日期（留空按新规试算）</Label>
+                    <Input id="ozon-vat-clearance-on" type="date" value={settings?.clearanceOn ?? ""}
+                      onChange={(event) => patch({ clearanceOn: event.target.value || undefined })} className="h-8 min-w-0" />
+                  </div>
+                </>
+              )}
+              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                <a href={CUSTOMS_POLICY_SOURCES.vat} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-2">俄罗斯 VAT 法条</a>
+                <a href={CUSTOMS_POLICY_SOURCES.threshold} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-2">欧亚经济联盟免税门槛</a>
+                <a href={CUSTOMS_POLICY_SOURCES.duty} target="_blank" rel="noreferrer" className="text-primary underline underline-offset-2">关税税率及例外</a>
+              </div>
+            </div>
+          </details>
+          {quote.basis === "missing-rate" ? (
+            <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-amber-900">
+              <span role="status">{importTaxPendingMessage(quote.basis)}</span>
               <button type="button" className="cursor-pointer font-medium text-primary underline underline-offset-2"
                 onClick={onOpenExchangeRates}>查看汇率设置</button>
             </div>
-          )}
-          {band !== "over200" && (
-            <div className="min-w-0 space-y-1">
-              <Label htmlFor="ozon-vat-paid-on" className="text-xs">买家付款日期（≤ €200，留空按新规）</Label>
-              <Input id="ozon-vat-paid-on" type="date" value={settings?.paidOn ?? ""}
-                onChange={(event) => patch({ paidOn: event.target.value || undefined })} className="h-8 min-w-0" />
+          ) : quote.basis === "missing-duty" ? (
+            <p role="status" className="text-xs text-amber-900">{importTaxPendingMessage(quote.basis)}</p>
+          ) : (
+            <div className="space-y-1 rounded-md bg-card p-2 text-xs text-muted-foreground">
+              {quote.goodsValueEUR !== undefined && <p>计税货值约 €{quote.goodsValueEUR.toFixed(2)} · 核算重量 {(customsWeight / 1000).toFixed(3)} kg</p>}
+              <p>关税 ¥{quote.dutyRMB.toFixed(2)} · 进口 VAT ¥{quote.amount.toFixed(2)}</p>
+              {quote.dutyRMB > 0 && <p>{dutyPayer === "seller" ? "关税已计入卖家成本。" : "关税由买家承担，不计入卖家成本。"}</p>}
+              {regime === "planned2027" && quote.basis === "before-start" && <p role="status" className="font-medium text-amber-900">订单未进入新规税期，未计入这项进口增值税。</p>}
+              {regime === "planned2027" && quote.regime === "legacy" && <p role="status" className="font-medium text-amber-900">报关日早于试算生效日，关税按旧规测算。</p>}
             </div>
           )}
-          {band !== "upTo200" && (
-            <div className="min-w-0 space-y-1">
-              <Label htmlFor="ozon-vat-duty" className="text-xs">应付进口关税（¥，超过 €200 时使用）</Label>
-              <Input id="ozon-vat-duty" type="number" min="0" step="0.01" value={settings?.customsDutyRMB ?? ""}
-                onChange={(event) => patch({ customsDutyRMB: Number.isFinite(event.target.valueAsNumber) ? Math.max(0, event.target.valueAsNumber) : undefined })}
-                placeholder="未填暂按 ¥0" className="h-8" />
-            </div>
-          )}
+          <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
+            {quote.regime === "planned2027" ? <>
+              <p>€200 及以下免关税。生效日起下单且付款的订单，从含税成交价中按 22/122 拆出进口 VAT。</p>
+              <p>超过 €200 的普通商品，关税按全额货值的 5% 计，至少 €1/kg。进口 VAT 为（申报货值 + 应付关税）× 22%，与关税承担方无关。</p>
+            </> : <p>旧规个人邮包的免税限额为 €200 及 31 公斤。关税取货值超额的 15% 和超重部分每公斤 €2 两者较高值。</p>}
+            <p>适用于直购进口到俄罗斯的 B2C 普通商品。仓配一般进口另按相应规则。特殊税目请填实际应付关税。</p>
+          </div>
         </div>
       )}
-      <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
-        <p>目标售价填优惠后的实际成交价。€200 及以下按付款日期判断，含税成交价 × 22/122。生效日前付款的订单免计此项。</p>
-        <p>超过 €200 的订单按清关已进入新税期直接计税，税额为（成交货值 + 应付进口关税）× 22%。增值税由 Ozon 代扣。</p>
-        {basis === "before-start" && <p role="status" className="font-semibold text-amber-900">当前付款日期早于生效日，此订单未计入进口增值税。</p>}
-      </div>
     </div>
   );
 }

@@ -69,7 +69,7 @@ export function PricingRecommendationPanel({ recommendations, options, preferenc
               。采纳后才更新售价和计算物流。
             </p>
             <p className="text-muted-foreground">{PRICING_PREFERENCES[preference].rule}</p>
-            {pendingTax ? <p className="rounded-md bg-amber-50 p-2 text-amber-900">进口增值税待估。请补齐欧元汇率或手动选择计税货值，再比较报价。</p> : (
+            {pendingTax ? <p className="rounded-md bg-amber-50 p-2 text-amber-900">进口税费待估。请先核对税费面板中的汇率和适用关税，再比较报价。</p> : (
               <>
                 {boundary && (
                   <div className="space-y-1.5 rounded-md border border-amber-200 bg-amber-50 p-2.5 text-amber-950">

@@ -61,7 +61,7 @@ import { getLogisticsMode, OGL_SOURCE_URL, OGL_RATE_DATE } from "@/lib/ogl";
 import { getShippingValueRange } from "@/lib/shipping-eligibility";
 import { selectShippingSheets } from "@/lib/shipping-workbook";
 import { selectCommissionSheetName } from "@/lib/commission-parsing";
-import { calculateImportVat, IMPORT_VAT_START } from "@/lib/import-vat";
+import { calculateImportVat, importTaxPendingMessage, isImportTaxPending } from "@/lib/import-vat";
 import { convertCurrency, positiveRate, type ExchangeRateMode, type ExchangeRates } from "@/lib/exchange-rates";
 import { useExchangeQuote } from "@/lib/use-exchange-quote";
 import { OFFICIAL_RATE_KINDS, OFFICIAL_RATE_LABELS, type OfficialRateKind, type OfficialRateOrigin } from "@/lib/official-rate-types";
@@ -111,7 +111,7 @@ const DEFAULT_INPUT: CalculationInput = {
   rivalPrice: 0, // 竞品售价
   rivalCurrency: 'RMB' as const, // 竞品售价货币模式
   multiItemCount: 1, // 单单购买数量
-  importVat: { enabled: true, valueBand: "upTo200" },
+  importVat: { enabled: true, valueBand: "auto" },
   taxEnabled: false, // 税务核算默认关闭
   vatRate: 13, // 增值税率 13%
   corporateTaxRate: 25, // 企业所得税率 25%
@@ -1075,15 +1075,17 @@ export default function Home() {
         targetPriceRMB: getRiskAdjustedRevenueRMB(rawPrice ?? 0, baseInput.exchangeRateBuffer),
         exchangeRate: batchRubPerCny,
         quoteExchangeRate: rates.rubPerCny,
-        importVat: baseInput.importVat && { ...baseInput.importVat, rubPerEur: rates.rubPerEur },
+        importVat: baseInput.importVat && {
+          ...baseInput.importVat, rubPerEur: rates.rubPerEur,
+          customsValueEUR: undefined, customsWeightGrams: undefined,
+        },
         valueLimitCurrency: row.valueLimitCurrency || baseInput.valueLimitCurrency,
         designatedProviders: baseInput.designatedProviders || [],
       };
       const rowCommission = getCommissionByCategory(rowInput.primaryCategory, rowInput.secondaryCategory, rowInput.tertiaryCategory);
       const priceError = row.targetPriceError || (!rawPrice ? (row.targetPrice?.currency === "EUR" ? "缺少欧元汇率，无法折算目标售价" : "缺少有效目标售价") : undefined);
       const weightError = !positiveRate(row.weight) ? "缺少有效的商品实重" : undefined;
-      const taxError = rowInput.importVat?.enabled && rowInput.importVat.valueBand === "auto" && !positiveRate(rates.rubPerEur)
-        ? "缺少欧元汇率，进口增值税无法计算" : undefined;
+      const taxError = importTaxPendingMessage(calculateImportVat(rowInput, rowInput.targetPriceRMB).basis);
       const commissionError = !rowCommission ? `未匹配佣金类目：${rowInput.primaryCategory || "空"} / ${rowInput.secondaryCategory || "空"}` : undefined;
       if (priceError || weightError || taxError || !rowCommission) {
         return {
@@ -1216,7 +1218,7 @@ export default function Home() {
     if (batchResults.length === 0) return;
     downloadCsv(
       `ozon_batch_results_${new Date().toISOString().slice(0, 10)}.csv`,
-      ["行号", "SKU", "状态", "一级类目", "二级类目", "售价RMB", "净利", "ROI", "利润率", "风险", "可用渠道", "计抛", "推荐物流", "失败/建议", "进口增值税RMB", "计税提示"],
+      ["行号", "SKU", "状态", "一级类目", "二级类目", "售价RMB", "净利", "ROI", "利润率", "风险", "可用渠道", "计抛", "推荐物流", "失败/建议", "进口增值税RMB", "进口关税RMB", "卖家承担关税RMB", "计税提示"],
       batchResults.map((item) => [
         item.rowIndex,
         item.sku || "",
@@ -1232,21 +1234,25 @@ export default function Home() {
         item.hasVolumetric ? "是" : "否",
         item.selectedChannel ? `${item.selectedChannel.thirdParty}-${item.selectedChannel.name}` : "",
         item.errorReason || (item.suggestedPriceRMB ? `建议售价>=${Math.ceil(item.suggestedPriceRMB)}` : ""),
-        item.result?.warnings.some((warning) => warning.startsWith("进口增值税待估")) ? "" : item.result?.costs.importVat?.toFixed(2),
-        item.result?.warnings.filter((warning) => warning.includes("进口增值税")).join(" | "),
+        item.result?.costs.importVat?.toFixed(2),
+        item.result?.importCustoms?.dutyRMB.toFixed(2),
+        item.result?.costs.importDuty?.toFixed(2),
+        item.result?.warnings.filter((warning) => warning.startsWith("进口税费待估")).join(" | "),
       ])
     );
   }, [batchResults]);
 
   const handleExportSingleReport = useCallback(() => {
     const activeTax = result.taxes?.enabled ? result.taxes : null;
-    const importVat = calculateImportVat({ importVat: input.importVat, exchangeRate: effectiveRubPerCny }, effectiveTargetPriceRMB);
+    const importVat = result.importCustoms ?? calculateImportVat(effectiveInput, effectiveTargetPriceRMB);
+    const taxPending = isImportTaxPending(importVat.basis);
     const importVatNote = {
       off: "已关闭",
-      "before-start": `买家付款早于 ${IMPORT_VAT_START}`,
+      "before-start": "清关适用旧规，或购买/付款早于新规生效",
       gross: "含税实际成交价 × 22/122",
-      customs: `（实际成交货值 + 进口关税 ¥${input.importVat?.customsDutyRMB ?? 0}）× 22%`,
+      customs: `计税基础 ¥${importVat.taxableBaseRMB.toFixed(2)}，税率 22%`,
       "missing-rate": "待估：缺少欧元兑卢布汇率",
+      "missing-duty": "待估：未填写手动关税金额",
     }[importVat.basis];
     const firstSuggestion = result.suggestions[0] || (result.netProfit < 0 ? "提高售价或降低成本" : "继续观察物流与广告风险");
     const settings = normalizePricingSettings(input.pricingSettings);
@@ -1283,12 +1289,15 @@ export default function Home() {
           ["定价", "最高价格RUB", ozonPricing.highestPriceRUB, "按当前汇率折算"],
           ["定价", "划线价RUB", ozonPricing.strikePriceRUB, "按当前汇率折算"],
         ] : []),
-        ["结果", "净利润", result.netProfit.toFixed(2), [!selectedChannel ? "未计跨境运费" : "", importVat.basis === "missing-rate" ? "未计进口增值税" : ""].filter(Boolean).join("；")],
+        ["结果", "净利润", result.netProfit.toFixed(2), [!selectedChannel ? "未计跨境运费" : "", taxPending ? "未计进口税费" : ""].filter(Boolean).join("；")],
         ["结果", "ROI", result.roi.toFixed(1), "%"],
         ["结果", "利润率", result.profitMargin.toFixed(1), "%"],
         ["成本", "总成本", result.costs.total.toFixed(2), ""],
-        ["成本", "进口增值税", importVat.basis === "missing-rate" ? "" : importVat.amount.toFixed(2), importVatNote],
-        ["税务", "进口增值税生效日", IMPORT_VAT_START, ""],
+        ["成本", "进口增值税", taxPending ? "" : importVat.amount.toFixed(2), importVatNote],
+        ["成本", "卖家承担的进口关税", taxPending ? "" : importVat.sellerDutyRMB.toFixed(2), "计入卖家总成本"],
+        ["税务", "应付进口关税", taxPending ? "" : importVat.dutyRMB.toFixed(2), input.importVat?.dutyPayer === "seller" ? "卖家承担" : "买家承担"],
+        ["税务", "估算申报货值EUR", importVat.goodsValueEUR?.toFixed(2), ""],
+        ["税务", "进口税制情景", importVat.basis === "off" ? "未启用" : importVat.regime === "legacy" ? "旧规个人邮包" : "2027新规试算", `假设切换日 ${importVat.effectiveOn}`],
         ["成本", "支付手续费", result.costs.paymentFee.toFixed(2), `${input.paymentFee || 0}%`],
         ["成本", "星星计划", (result.costs.starPlanFee || 0).toFixed(2), input.starPlanEnabled ? `${input.starPlanRate || 1.5}%` : "关闭"],
         ["成本", "Ozon Premium", (result.costs.ozonPremiumFee || 0).toFixed(2), input.ozonPremiumEnabled ? `${input.ozonPremiumRate || 2.5}%` : "关闭"],
@@ -1306,7 +1315,7 @@ export default function Home() {
         ] : []),
       ]
     );
-  }, [activeRates, effectiveRubPerCny, effectiveTargetPriceRMB, exchangeRateMode, input, result, selectedChannel, stressTest]);
+  }, [activeRates, effectiveInput, effectiveRubPerCny, effectiveTargetPriceRMB, exchangeRateMode, input, result, selectedChannel, stressTest]);
 
   const handleCopyOzonPrice = useCallback(async (label: string, value: string) => {
     try {
@@ -1550,14 +1559,15 @@ export default function Home() {
       plainText: `货值口径${input.valueLimitCurrency} 模式${input.fulfillmentMode || "RFBS"} 售价${cnyToRub(input.targetPriceRMB, input.exchangeRate).toFixed(0)}RUB 汇率${input.exchangeRate.toFixed(2)}`,
     });
 
-    if (input.importVat?.enabled) {
-      const vat = calculateImportVat(input, input.targetPriceRMB);
+    if (input.importVat?.enabled && result.importCustoms) {
+      const vat = result.importCustoms;
       const label = {
-        off: "进口增值税已关闭",
-        "before-start": "付款早于生效日，未计进口增值税",
-        gross: `进口增值税 22% · ${IMPORT_VAT_START} 生效`,
-        customs: `进口增值税 22% · 按新税期清关计入${input.importVat.customsDutyRMB == null ? "（关税待填）" : ""}`,
-        "missing-rate": "进口增值税待估 · 请填写欧元兑卢布汇率",
+        off: "进口税费已关闭",
+        "before-start": vat.regime === "legacy" ? "旧规个人邮包 · 关税试算" : "早于新规购买或付款 · VAT未计",
+        gross: `俄罗斯 VAT 22% · 新规试算（${vat.effectiveOn}）`,
+        customs: "俄罗斯 VAT 22% · 计税基础含关税",
+        "missing-rate": "进口税费待估 · 请填写欧元兑卢布汇率",
+        "missing-duty": "进口税费待估 · 请填写手动关税",
       }[vat.basis];
       alerts.push({ id: `import-vat-${label}`, severity: "warning", label, plainText: label });
     }
@@ -1791,6 +1801,7 @@ export default function Home() {
     openPricingRecommendations,
     result.adRiskControl?.isOverBudget,
     result.netProfit,
+    result.importCustoms,
     result.profitMargin,
     result.suggestions,
     result.warnings.length,

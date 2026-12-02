@@ -1,6 +1,6 @@
 import { calculatePriceQuote, reversePriceFromMargin } from "./calculator";
 import { cnyToRub, compareCurrencyAmount, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, normalizeRubPerCny } from "./currency";
-import { importVatBands } from "./import-vat";
+import { calculateImportVat, isImportTaxPending } from "./import-vat";
 import { getShippingValueRange } from "./shipping-eligibility";
 import type { CalculationInput, CategoryCommission, ShippingChannel } from "./types";
 
@@ -88,7 +88,7 @@ export function calculatePricingRecommendations(
     targetPriceRMB: getRiskAdjustedRevenueRMB(price, input.exchangeRateBuffer),
   });
   const settlement = asSettlementInput(input.targetPriceRMB);
-  const pendingTax = importVatBands(settlement)[0].basis === "missing-rate";
+  const pendingTax = isImportTaxPending(calculateImportVat(settlement, settlement.targetPriceRMB).basis);
   const empty = { targetMargin: target, current: null, recommended: null, keepLowerTier: null, higherTierTarget: null, boundary: null, pendingTax };
   if (pendingTax || !eligibleChannels.length) return empty;
 

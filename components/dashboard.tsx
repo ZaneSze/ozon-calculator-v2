@@ -41,7 +41,7 @@ import { getCommissionTiersForMode, calculatePriceQuote, calculateSettlementScen
 import { PricingRecommendationPanel } from "@/components/pricing-recommendation-panel";
 import type { PricingRecommendations } from "@/lib/pricing-recommendations";
 import { PRICING_PREFERENCES, summarizePricingOptions, type PricingPreference } from "@/lib/pricing-option-summary";
-import { calculateImportVat, IMPORT_VAT_RATE } from "@/lib/import-vat";
+import { calculateImportVat, importTaxPendingMessage, IMPORT_VAT_RATE } from "@/lib/import-vat";
 import { cnyToRub, getRiskAdjustedRevenueRMB, getRiskAdjustedRubPerCny, rubToCny } from "@/lib/currency";
 import { calculateOzonPricing } from "@/lib/ozon-pricing";
 import { isProfitMarginBelowThreshold } from "@/lib/profit-threshold";
@@ -260,6 +260,7 @@ export function Dashboard({
       { name: "跨境运费", value: result.costs.internationalShipping },
       { name: "OGL电子服务费", value: result.costs.oglServiceFee || 0 },
       { name: "进口增值税", value: result.costs.importVat || 0 },
+      { name: "卖家承担关税", value: result.costs.importDuty || 0 },
       { name: "平台佣金", value: result.costs.commission },
       { name: "提现手续费", value: result.costs.withdrawalFee },
       { name: "支付手续费", value: result.costs.paymentFee },
@@ -556,6 +557,7 @@ export function Dashboard({
       { label: "物流运输费", value: breakdownCosts.internationalShipping, color: "#F59E0B" },
       { label: "OGL电子服务费", value: breakdownCosts.oglServiceFee || 0, color: "#2563EB" },
       { label: "进口增值税", value: breakdownCosts.importVat || 0, color: "#7C3E84" },
+      { label: "卖家承担关税", value: breakdownCosts.importDuty || 0, color: "#B45309" },
       { label: "其他增值税", value: breakdownTaxes?.vatPayable || 0, color: "#9D174D" },
       { label: "企业所得税", value: breakdownTaxes?.corporateTax || 0, color: "#64748B" },
       { label: "平台佣金", value: breakdownCosts.commission, color: "#10B981" },
@@ -669,8 +671,8 @@ export function Dashboard({
               <span className="text-muted-foreground">净利润：<b className={getFinanceTextClass(breakdownProfit)}>¥{breakdownProfit.toFixed(2)}</b></span>
             </div>
             {!selectedChannel && <p className="mt-1 text-xs text-amber-800">暂无可发物流，当前利润为未计运费的估算。</p>}
-            {importVat.basis === "missing-rate" &&
-              <p className="mt-1 text-xs text-amber-800">缺少欧元汇率，当前利润暂未扣除进口增值税。</p>}
+            {importTaxPendingMessage(importVat.basis) &&
+              <p className="mt-1 text-xs text-amber-800">当前利润暂未扣除进口税费。{importTaxPendingMessage(importVat.basis)}</p>}
             {input.multiItemCount > 1 && (
               <div className="mt-2 rounded-md border bg-secondary px-2 py-1 text-xs">
                 {multiItemProfit ? (
@@ -691,7 +693,12 @@ export function Dashboard({
                 <strong className="text-foreground">进口 VAT 税率 {importVatRate}%，占{breakdownLabel} {importVatPercent.toFixed(2)}%。</strong>
                 {importVat.basis === "gross"
                   ? `含税${breakdownLabel} ¥${breakdownAmount.toFixed(2)} × 22 ÷ 122 = ¥${importVat.amount.toFixed(2)}。`
-                  : `税额按（成交货值 + 应付进口关税）× ${importVatRate}% 估算，计税基础 ¥${(importVat.amount / IMPORT_VAT_RATE).toFixed(2)}，税额 ¥${importVat.amount.toFixed(2)}。`}
+                  : `税额按（申报货值 + 应付进口关税）× ${importVatRate}% 估算，计税基础 ¥${importVat.taxableBaseRMB.toFixed(2)}，税额 ¥${importVat.amount.toFixed(2)}。`}
+              </p>
+            )}
+            {importVat.dutyRMB > 0 && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                估算关税 ¥{importVat.dutyRMB.toFixed(2)}。{input.importVat?.dutyPayer === "seller" ? "卖家承担，计入总成本。" : "买家承担，单列展示。"}
               </p>
             )}
           </div>

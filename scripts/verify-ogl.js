@@ -123,6 +123,41 @@ near(vatAmount(2000.01, { ...oldPayment, enabled: false }), 0);
 near(vatAmount(2000 / 1.25, newVat, 12 * 1.25), 1600 * 22 / 122);
 assert.equal(calculateImportVat({ importVat: { enabled: true, valueBand: "auto" }, exchangeRate: 12 }, 122).basis, "missing-rate");
 
+// 俄罗斯直购：新规关税用全额，旧规用超额；重量是实际申报重量。
+const automatic = { enabled: true, valueBand: "auto", rubPerEur: 120, dutyMode: "auto" };
+const taxAt = (price, settings = automatic, weight = 1000, exchangeRate = 12) =>
+  calculateImportVat({ importVat: settings, exchangeRate, weight }, price);
+near(taxAt(2000).dutyRMB, 0);
+near(taxAt(2000).amount, 2000 * 22 / 122);
+near(taxAt(2000.1).dutyRMB, 100.005);
+near(taxAt(2000.1).amount, (2000.1 + 100.005) * 0.22);
+near(taxAt(2000.1, automatic, 30_000).dutyRMB, 300);
+near(taxAt(2000, automatic, 35_000).dutyRMB, 0);
+near(taxAt(2200, { ...automatic, regime: "legacy" }, 35_000).dutyRMB, 80);
+near(taxAt(2200, { ...automatic, clearanceOn: "2026-12-31" }).dutyRMB, 30);
+near(taxAt(2200, { ...automatic, clearanceOn: "2027-01-01", effectiveOn: "2027-02-01" }).amount, 0);
+near(taxAt(2000, { ...automatic, orderedOn: "2026-12-31", paidOn: "2027-01-01" }).amount, 0);
+near(taxAt(2000.1, { ...automatic, paidOn: "2026-12-31" }).amount, (2000.1 + 100.005) * 0.22);
+near(taxAt(1500, { ...automatic, customsValueEUR: 250 }).taxableBaseRMB, 2625);
+near(taxAt(1500, { ...automatic, customsValueEUR: 250, customsWeightGrams: 20_000 }).dutyRMB, 200);
+assert.equal(taxAt(1900, { ...automatic, customsRubPerEur: 100 }).basis, "customs");
+near(taxAt(2000.1, { ...automatic, dutyMode: "manual", customsDutyRMB: 0 }).dutyRMB, 0);
+assert.equal(taxAt(2000.1, { ...automatic, dutyMode: "manual" }).basis, "missing-duty");
+near(taxAt(2000.1).sellerDutyRMB, 0);
+near(taxAt(2000.1, { ...automatic, dutyPayer: "seller" }).sellerDutyRMB, 100.005);
+
+const autoOrder = { ...input, purchaseCost: 1700, targetPriceRMB: 2400, importVat: { ...automatic, dutyPayer: "seller" } };
+const buyerOrder = { ...autoOrder, importVat: { ...automatic, dutyPayer: "buyer" } };
+const sellerQuote = performFullCalculation(autoOrder, commission, undefined);
+const buyerQuote = performFullCalculation(buyerOrder, commission, undefined);
+near(sellerQuote.costs.importVat, buyerQuote.costs.importVat);
+near(sellerQuote.costs.importDuty, 120);
+near(buyerQuote.netProfit - sellerQuote.netProfit, 120);
+const autoReverse = reversePriceFromMargin(20, autoOrder, commission, undefined);
+assert.ok(!autoReverse.error && autoReverse.priceRMB > 2000, "应在 VAT 和卖家关税叠加后反推");
+assert.ok(performFullCalculation({ ...autoOrder, targetPriceRMB: autoReverse.priceRMB }, commission).profitMargin >= 20);
+assert.ok(performFullCalculation({ ...autoOrder, targetPriceRMB: autoReverse.priceRMB - 0.01 }, commission).profitMargin < 20);
+
 for (const channel of [small, { ...small, logisticsMode: "thirdParty" }]) {
   const trial = { ...input, targetPriceRMB: 2100, purchaseCost: 1320, importVat: oldPayment };
   const untaxed = performFullCalculation({ ...trial, importVat: { enabled: false } }, commission, channel);
