@@ -40,6 +40,7 @@ import {
   getPlanningCommission,
   getChargeableWeight,
   calculateSixTierPricing,
+  reversePriceFromMargin,
   calculateSuggestedPrice,
   detectShippingDimensionLimits,
 } from "@/lib/calculator";
@@ -53,7 +54,8 @@ import {
   getRiskAdjustedRubPerCny,
   normalizeExchangeRateBuffer,
 } from "@/lib/currency";
-import { parseBatchInput as parseBatchCsvInput } from "@/lib/batch-parsing";
+import { getBatchProductFields, parseBatchInput as parseBatchCsvInput } from "@/lib/batch-parsing";
+import { getWhdEstimateVolumeLiters } from "@/lib/whd-resale";
 import {
   downloadBatchTemplate,
   downloadCommissionTemplate,
@@ -87,7 +89,7 @@ function withElectronicFee(channel: ShippingChannel, overrides: CalculationInput
 
 // 默认输入：售价为 RMB（1500 RUB ÷ 12 = 125 RMB）
 const DEFAULT_INPUT: CalculationInput = {
-  logisticsMode: "thirdParty",
+  logisticsMode: "OGL",
   primaryCategory: "电子产品",
   secondaryCategory: "电子产品配饰",
   tertiaryCategory: "",
@@ -134,6 +136,7 @@ const DEFAULT_INPUT: CalculationInput = {
 
 const EMPTY_INPUT: CalculationInput = {
   ...DEFAULT_INPUT,
+  purchaseCostMissing: true,
   length: 0,
   width: 0,
   height: 0,
@@ -196,6 +199,7 @@ interface BatchResultItem {
   sku?: string;
   input: CalculationInput;
   displayTargetPriceRMB?: number;
+  estimatedTargetMargin?: number;
   selectedChannel: ShippingChannel | null;
   result: CalculationResult | null;
   status: "success" | "failed";
@@ -358,9 +362,10 @@ export default function Home() {
     rubPerCny: positiveRate(storedInput.exchangeRate) ?? DEFAULT_INPUT.exchangeRate,
     rubPerEur: positiveRate(storedInput.importVat?.rubPerEur),
   }), [storedInput.exchangeRate, storedInput.importVat?.rubPerEur]);
+  const usingCbrQuote = exchangeRateMode === "auto" && !exchangeQuote.quote && Boolean(customsReferenceRates);
   const activeRates = exchangeRateMode === "manual"
     ? (storedInput.manualExchangeRates ?? savedRates)
-    : (exchangeQuote.quote?.rates ?? savedRates);
+    : (exchangeQuote.quote?.rates ?? customsReferenceRates ?? savedRates);
   const activeImportVat = useMemo(() => storedInput.importVat && { ...storedInput.importVat, rubPerEur: activeRates.rubPerEur }, [activeRates.rubPerEur, storedInput.importVat]);
   const input = useMemo<CalculationInput>(() => ({
     ...storedInput,
@@ -490,10 +495,10 @@ export default function Home() {
           ...parsedData,
           afterSales: parsedData.afterSales,
           exchangeRateMode: parsedData.exchangeRateMode === "manual" ? "manual" : "auto",
-          manualExchangeRates: {
+          manualExchangeRates: parsedData.manualExchangeRates || parsedData.exchangeRateMode === "manual" ? {
             rubPerCny: positiveRate(parsedData.manualExchangeRates?.rubPerCny ?? parsedData.exchangeRate) ?? DEFAULT_INPUT.exchangeRate,
             rubPerEur: positiveRate(parsedData.manualExchangeRates ? parsedData.manualExchangeRates.rubPerEur : parsedData.importVat?.rubPerEur),
-          },
+          } : undefined,
           cpcBillingMode: parsedData.cpcBillingMode || "bidCvr",
           cpcSalesPercent: parsedData.cpcSalesPercent || 0,
           starPlanEnabled: parsedData.starPlanEnabled || false,
@@ -624,7 +629,7 @@ export default function Home() {
       const allFavorites = baseShippingChannels.available.filter(ch => favoriteChannels.includes(ch.id));
       return {
         available: allFavorites,
-        unavailable: [],
+        unavailable: baseShippingChannels.unavailable.filter(ch => favoriteChannels.includes(ch.id)),
       };
     }
     return baseShippingChannels;
@@ -689,12 +694,16 @@ export default function Home() {
     [effectiveInput, commission, selectedChannel]
   );
   const { profit: planningProfit, margin: planningMargin, roi: planningRoi } = getPlanningMetrics(result);
-  const signedEstimateIssue = !commission ? "佣金费率待确认"
+  const productSizeMissing = [input.length, input.width, input.height, input.weight].some((value) => !positiveRate(value));
+  const saleEstimateVolume = getWhdEstimateVolumeLiters(input.length, input.width, input.height);
+  const signedEstimateIssue = input.purchaseCostMissing ? "请填写采购成本，确认为零时填 0" : productSizeMissing ? "请填写商品实重和包装长宽高"
+    : !positiveRate(input.targetPriceRMB) ? "请填写目标售价或按目标利润率反推"
+    : !commission ? "佣金费率待确认"
     : !selectedChannel ? "暂无匹配物流，运费待估"
       : result.importCustoms && isImportTaxPending(result.importCustoms.basis)
         ? importTaxPendingMessage(result.importCustoms.basis) ?? "进口税费待估"
         : null;
-  const profitEstimateIssue = signedEstimateIssue ?? result.afterSalesIssue ?? getAfterSalesIssue(input.afterSales, input.weight);
+  const profitEstimateIssue = signedEstimateIssue ?? result.afterSalesIssue ?? getAfterSalesIssue(input.afterSales, input.weight, saleEstimateVolume);
   
   const recommendationChannels = useMemo(() => {
     // 尺寸、重量和禁运条件保持不变，只纳入当前可发或仅因货值被拦截的渠道。
@@ -705,9 +714,9 @@ export default function Home() {
     return [...baseShippingChannels.available, ...blockedByValue].filter(({ id }) => visibleIds.has(id));
   }, [baseShippingChannels, pricingChannels]);
   const targetMargin = lockedMargin ?? normalizePricingTarget(input.pricingTargetMargin);
-  const recommendationIssue = getAfterSalesIssue(input.afterSales, input.weight) ?? (!commission
+  const recommendationIssue = (input.purchaseCostMissing ? "请先填写采购成本，确认为零时填 0。" : null) ?? getAfterSalesIssue(input.afterSales, input.weight, saleEstimateVolume) ?? (!commission
     ? "请先选定已匹配佣金的类目。"
-    : [input.length, input.width, input.height, input.weight].some((value) => !positiveRate(value))
+    : productSizeMissing
       ? "请先填写包装尺寸和实重。"
       : recommendationChannels.length === 0
         ? "在当前物流类型和筛选范围内，没有符合重量、尺寸及商品属性的渠道。"
@@ -729,9 +738,9 @@ export default function Home() {
 
   // 计算六档定价推荐矩阵（使用实际汇率）
   const sixTierPricing = useMemo(() => {
-    if (!commission) return [];
+    if (!commission || recommendationIssue) return [];
     return calculateSixTierPricing(effectiveInput, commission, selectedChannel || undefined, recommendationChannels);
-  }, [effectiveInput, commission, selectedChannel, recommendationChannels]);
+  }, [effectiveInput, commission, selectedChannel, recommendationChannels, recommendationIssue]);
 
   const displaySixTierPricing = useMemo(() => {
     return sixTierPricing.map((tier) => {
@@ -1080,10 +1089,12 @@ export default function Home() {
     const batchRubPerCny = getRiskAdjustedRubPerCny(rates.rubPerCny, baseInput.exchangeRateBuffer);
     const displayFactor = 1 + normalizeExchangeRateBuffer(baseInput.exchangeRateBuffer) / 100;
     return rows.map((row, index) => {
-      const rawPrice = row.targetPrice ? convertCurrency(row.targetPrice.amount, row.targetPrice.currency, "CNY", rates) : row.targetPriceRMB;
+      let rawPrice = row.targetPrice ? convertCurrency(row.targetPrice.amount, row.targetPrice.currency, "CNY", rates) : row.targetPriceRMB;
       const rowInput: CalculationInput = {
         ...baseInput,
         ...row,
+        ...getBatchProductFields(row),
+        purchaseCostMissing: row.purchaseCost === undefined,
         targetPriceRMB: getRiskAdjustedRevenueRMB(rawPrice ?? 0, baseInput.exchangeRateBuffer),
         exchangeRate: batchRubPerCny,
         quoteExchangeRate: rates.rubPerCny,
@@ -1099,12 +1110,29 @@ export default function Home() {
         designatedProviders: baseInput.designatedProviders || [],
       };
       const rowCommission = getPlanningCommission(rowInput, getCommissionByCategory(rowInput.primaryCategory, rowInput.secondaryCategory, rowInput.tertiaryCategory));
-      const priceError = row.targetPriceError || (!rawPrice ? (row.targetPrice?.currency === "EUR" ? "缺少欧元汇率，无法折算目标售价" : "缺少有效目标售价") : undefined);
-      const weightError = !positiveRate(row.weight) ? "缺少有效的商品实重" : undefined;
+      const rowTargetMargin = normalizePricingTarget(baseInput.pricingTargetMargin);
+      let suggestedChannelId: string | undefined;
+      let solveError: string | undefined;
+      if (row.estimateTargetPrice && rowCommission && !row.productInputError && !row.backendPriceError && !row.customsDutyError) {
+        const specified = rowInput.designatedProviders.filter((provider) => provider !== "__favorites__");
+        const candidates = shippingData.filter((channel) => getLogisticsMode(channel) === (rowInput.logisticsMode ?? "thirdParty")
+          && (!specified.length || specified.includes(channel.thirdParty))
+          && (!rowInput.designatedProviders.includes("__favorites__") || favoriteChannels.includes(channel.id)))
+          .map((channel) => withElectronicFee(channel, rowInput.logisticsFeeOverrides));
+        const solved = reversePriceFromMargin(rowTargetMargin, rowInput, rowCommission, undefined, candidates);
+        if (solved.error || !solved.channelId) solveError = solved.error ?? "当前条件下没有达标建议价";
+        else {
+          rawPrice = Math.round(solved.priceRMB * displayFactor * 100) / 100;
+          rowInput.targetPriceRMB = getRiskAdjustedRevenueRMB(rawPrice, baseInput.exchangeRateBuffer);
+          suggestedChannelId = solved.channelId;
+        }
+      }
+      const priceError = row.targetPriceError || solveError || (!rawPrice && !row.estimateTargetPrice
+        ? (row.targetPrice?.currency === "EUR" ? "缺少欧元汇率，无法折算目标售价" : "缺少有效目标售价") : undefined);
       const taxError = importTaxPendingMessage(calculateImportVat(rowInput, rowInput.targetPriceRMB).basis);
       const commissionError = !rowCommission ? `未匹配佣金类目：${rowInput.primaryCategory || "空"} / ${rowInput.secondaryCategory || "空"}` : undefined;
-      const afterSalesError = getAfterSalesIssue(rowInput.afterSales, rowInput.weight);
-      if (priceError || row.backendPriceError || row.customsDutyError || weightError || taxError || afterSalesError || !rowCommission) {
+      const afterSalesError = getAfterSalesIssue(rowInput.afterSales, rowInput.weight, getWhdEstimateVolumeLiters(rowInput.length, rowInput.width, rowInput.height));
+      if (priceError || row.backendPriceError || row.customsDutyError || row.productInputError || taxError || afterSalesError || !rowCommission) {
         return {
           rowIndex: index + 2,
           sku: row.sku,
@@ -1113,7 +1141,7 @@ export default function Home() {
           selectedChannel: null,
           result: null,
           status: "failed",
-          errorReason: [priceError, row.backendPriceError, row.customsDutyError, weightError, taxError, afterSalesError, commissionError].filter(Boolean).join("；"),
+          errorReason: [priceError, row.backendPriceError, row.customsDutyError, row.productInputError, taxError, afterSalesError, commissionError].filter(Boolean).join("；"),
           availableChannelCount: 0,
           unavailableChannelCount: 0,
           riskLevel: "高",
@@ -1149,10 +1177,11 @@ export default function Home() {
       const quoteShipping = (channel: ShippingChannel) =>
         calculateShippingCost(channel, rowInput.weight, rowInput.length, rowInput.width, rowInput.height, rowInput.weight)
         + calculateListingElectronicFee(channel, backendRub, batchRubPerCny);
-      const selected = rowChannels.available.map((channel) => withElectronicFee(channel, rowInput.logisticsFeeOverrides))
-        .sort((a, b) => quoteShipping(a) - quoteShipping(b))[0] || null;
+      const options = rowChannels.available.map((channel) => withElectronicFee(channel, rowInput.logisticsFeeOverrides));
+      const selected = suggestedChannelId ? options.find((channel) => channel.id === suggestedChannelId)
+        : options.sort((a, b) => quoteShipping(a) - quoteShipping(b))[0];
       if (!selected) {
-        const suggestedPrice = calculateSuggestedPrice(rowChannels.unavailable, batchRubPerCny, rowInput.valueLimitCurrency, rowInput, rowCommission, 20);
+        const suggestedPrice = calculateSuggestedPrice(rowChannels.unavailable, batchRubPerCny, rowInput.valueLimitCurrency, rowInput, rowCommission, rowTargetMargin);
         const displaySuggestedPriceRMB = Math.ceil(suggestedPrice.suggestedPriceRMB * displayFactor * 100) / 100;
         return {
           rowIndex: index + 2,
@@ -1198,6 +1227,7 @@ export default function Home() {
         selectedChannel: selected,
         result: calculation,
         status: "success",
+        estimatedTargetMargin: row.estimateTargetPrice ? rowTargetMargin : undefined,
         netProfit: metrics.profit,
         roi: metrics.roi,
         profitMargin: metrics.margin,
@@ -1207,7 +1237,7 @@ export default function Home() {
         hasVolumetric,
       };
     });
-  }, [customsReferenceRates, favoriteChannels, getCommissionByCategory, getShippingChannels]);
+  }, [customsReferenceRates, favoriteChannels, getCommissionByCategory, getShippingChannels, shippingData]);
 
   // 保留导入时的商品和费用参数，汇率变化时重新计算该批数据。
   const batchResults = useMemo(() => batchSource
@@ -1238,14 +1268,15 @@ export default function Home() {
         return;
       }
 
-      const nextResults = calculateBatchRows(parsed.rows, input, activeRates);
-      setBatchSource({ rows: parsed.rows, input });
+      const batchInput = { ...input, pricingTargetMargin: targetMargin };
+      const nextResults = calculateBatchRows(parsed.rows, batchInput, activeRates);
+      setBatchSource({ rows: parsed.rows, input: batchInput });
       setActiveWorkspace("batch");
 
       const successCount = nextResults.filter((item) => item.status === "success").length;
-      const failedCount = nextResults.length - successCount + parsed.errors.length;
+      const failedCount = nextResults.length - successCount;
       setUploadToast({
-        message: `✅ 批量计算完成：成功 ${successCount} 行，失败/警告 ${failedCount} 行`,
+        message: `批量计算完成，成功 ${successCount} 行，失败 ${failedCount} 行${parsed.errors.length ? `，导入提示 ${parsed.errors.length} 条` : ""}`,
         type: successCount > 0 ? "success" : "error",
       });
     } catch (err) {
@@ -1257,7 +1288,7 @@ export default function Home() {
       setIsBatchCalculating(false);
       e.target.value = "";
     }
-  }, [activeRates, calculateBatchRows, input]);
+  }, [activeRates, calculateBatchRows, input, targetMargin]);
 
   const handleLoadBatchRowToSingle = useCallback((row: BatchResultItem) => {
     const restoredPrice = row.displayTargetPriceRMB ?? row.input.targetPriceRMB;
@@ -1312,7 +1343,8 @@ export default function Home() {
         item.result?.netProfit.toFixed(2),
         item.result?.afterSales?.expectedLoss.toFixed(2),
         item.input.listingFees?.backendPriceRMB,
-        item.result ? [item.result.afterSales ? "净利、ROI及利润率含售后" : "按正常签收", ...item.result.warnings].join(" | ") : "",
+        item.result ? [item.estimatedTargetMargin === undefined ? "按填入的售价" : `按 ${item.estimatedTargetMargin}% 反推建议售价`,
+          item.result.afterSales ? "净利、ROI及利润率含售后" : "按正常签收", ...item.result.warnings].join(" | ") : "",
       ])
     );
   }, [batchResults]);
@@ -1335,7 +1367,7 @@ export default function Home() {
     const ozonPricing = calculateOzonPricing(input.targetPriceRMB, input.exchangeRate, settings);
     const rateSource = exchangeRateMode === "manual" ? "手填" : exchangeQuote.quote
       ? `${exchangeQuote.failed ? "自动刷新失败，沿用缓存" : "在线报价"} · ${new Date(exchangeQuote.quote.fetchedAt).toISOString()}`
-      : "在线报价待获取，沿用此前设置或默认值";
+      : usingCbrQuote ? `俄罗斯央行日汇率 · ${customsReferenceRates?.effectiveDate}` : "在线报价待获取，沿用此前设置或默认值";
     const describeStress = (scenario: typeof stressTest.at5PercentDrop) => {
       const issue = profitEstimateIssue ?? scenario.afterSalesIssue ?? (scenario.pendingTax ? "进口税费待估" : null);
       return [issue ? "" : scenario.profit.toFixed(2), issue ?? "1 CNY = N RUB"];
@@ -1383,9 +1415,9 @@ export default function Home() {
           ["售后测算", "每笔下单预计成交回款", result.afterSales.expectedRevenue.toFixed(2), "售价按正常签收占比加权"],
           ["售后测算", "售后调整后利润率", profitEstimateIssue ? "" : result.afterSales.profitMargin.toFixed(2), profitEstimateIssue ?? "%，定价参考"],
           ["售后测算", "售后调整后ROI", profitEstimateIssue ? "" : planningRoi.toFixed(1), profitEstimateIssue ?? "%"],
-          ...result.afterSales.caseLosses.map((entry) =>
+          ...(profitEstimateIssue ? [] : result.afterSales.caseLosses).map((entry) =>
             ["售后测算", `${entry.label}每笔预计损失`, entry.lossPerOrder.toFixed(2), `${entry.rate.toFixed(2)}% × 单次损失，分摊 ¥${entry.expectedLoss.toFixed(2)}`]),
-          ...result.afterSales.overallScenarios.map((entry) =>
+          ...(profitEstimateIssue ? [] : result.afterSales.overallScenarios).map((entry) =>
             ["售后情景", `${entry.label}（${entry.rate}%）预计净利`, entry.netProfit.toFixed(2), `利润率 ${entry.profitMargin.toFixed(2)}%`]),
           ...result.afterSales.whdResales.flatMap((resale) => [
             [`WHD · ${resale.label}`, "预计成功再售率", resale.resaleRate, "%"],
@@ -2102,6 +2134,7 @@ export default function Home() {
               exchangeRateBuffer={input.exchangeRateBuffer}
               onExchangeRateBufferChange={handleExchangeRateBufferChange}
               customsReferenceRates={customsReferenceRates}
+              usingCbrQuote={usingCbrQuote}
               customsOverrideRubPerEur={input.importVat?.customsRubPerEur}
             />
 
@@ -2312,10 +2345,15 @@ export default function Home() {
                   pricingTargetMargin={targetMargin}
                   onPricingTargetChange={updateTargetMargin}
                   onApplyTwentyPercent={applyTwentyPercentTarget}
+                  suggestedPriceRMB={pricingRecommendations?.recommended?.priceRMB}
+                  onUseSuggestedPrice={() => {
+                    const option = pricingRecommendations?.recommended;
+                    if (option?.meetsTarget) applyPricingOption(option.priceRMB, option.channelId);
+                  }}
                   onOpenPricingRecommendations={openPricingRecommendations}
                   adRiskControl={result.adRiskControl}
                   calculatedCosts={result.costs}
-                  afterSalesSentLossReady={input.targetPriceRMB > 0 && Boolean(selectedChannel)
+                  afterSalesSentLossReady={!input.purchaseCostMissing && !productSizeMissing && input.targetPriceRMB > 0 && Boolean(selectedChannel)
                     && Boolean(result.importCustoms && !isImportTaxPending(result.importCustoms.basis))}
                   shippingData={shippingData}
                   selectedBillingInfo={selectedBillingInfo}
@@ -2395,11 +2433,11 @@ export default function Home() {
                   </div>
                   <div className="flex items-center gap-1">
                     <span className="text-muted-foreground">佣金</span>
-                    <span className="font-bold text-foreground tabular-nums">¥{result.costs.commission.toFixed(1)} ({result.commissionRate}%)</span>
+                    <span className="font-bold text-foreground tabular-nums">{commission && input.targetPriceRMB > 0 ? `¥${result.costs.commission.toFixed(2)} (${result.commissionRate}%)` : "待估"}</span>
                   </div>
                   <div className="flex items-center gap-1">
                     <span className="text-muted-foreground">售价</span>
-                    <span className="font-bold text-primary tabular-nums">¥{input.targetPriceRMB.toFixed(0)}</span>
+                    <span className="font-bold text-primary tabular-nums">{input.targetPriceRMB > 0 ? `¥${input.targetPriceRMB.toFixed(2)}` : "待填"}</span>
                   </div>
                   <div className="flex items-center gap-1">
                     <span className="text-muted-foreground">可发渠道</span>
@@ -2632,7 +2670,7 @@ export default function Home() {
                   <span>批量 SKU 核算工作台</span>
                 </h1>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  使用当前汇率、汇率安全缓冲、广告/税费及退货参数批量测算多款商品利润与推荐渠道。支持一键载入单品精算微调。
+                  每行填写商品类目、尺寸、实重和采购价。售价列留空时按导入时的目标利润率反推建议价。头程与包装费留空沿用当前设置，填 0 按零计算。带电或含液商品请标明。
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2762,7 +2800,8 @@ export default function Home() {
                               <td className="p-2.5 font-semibold text-foreground">#{item.rowIndex} {item.sku || "未命名"}</td>
                               <td className="p-2.5 text-muted-foreground">{item.input.secondaryCategory}</td>
                               <td className="p-2.5 text-right font-bold text-primary tabular-nums">
-                                ¥{((item.displayTargetPriceRMB ?? item.input.targetPriceRMB) || 0).toFixed(0)}
+                                ¥{((item.displayTargetPriceRMB ?? item.input.targetPriceRMB) || 0).toFixed(2)}
+                                {item.estimatedTargetMargin !== undefined && <small className="block text-muted-foreground">{item.estimatedTargetMargin}% 建议价</small>}
                               </td>
                               <td className="p-2.5 text-right text-foreground tabular-nums">
                                 {item.result ? `¥${item.result.costs.commission.toFixed(2)} (${item.result.commissionRate}%)` : "-"}
@@ -3252,7 +3291,7 @@ function MultiItemConfirmDialog({
               </label>
             ))}
           </div>
-          <p className="text-xs text-muted-foreground">未填完整时，尺寸按商品短边叠放估算，重量按单件实重乘数量估算。</p>
+          <p className="text-xs text-muted-foreground">优先使用已填的整箱尺寸和重量。缺少的边长按单件短边叠放估算，重量按件数估算。</p>
           {(initialInput.importVat?.dutyMode === "manual" || initialInput.importVat?.customsDutyRMB !== undefined) && (
             <label className="block space-y-1 text-xs">
               <span>整票手填关税（¥，免税填 0）</span>
@@ -3276,8 +3315,12 @@ function MultiItemConfirmDialog({
                 type="number"
                 min={0}
                 step={0.01}
-                value={initialInput.purchaseCost}
-                onChange={(e) => onFormChange({ ...initialInput, purchaseCost: parseFloat(e.target.value) || 0 })}
+                value={initialInput.purchaseCostMissing ? "" : initialInput.purchaseCost}
+                onChange={(e) => {
+                  const price = e.currentTarget.valueAsNumber;
+                  const missing = !Number.isFinite(price) || price < 0;
+                  onFormChange({ ...initialInput, purchaseCost: missing ? 0 : price, purchaseCostMissing: missing });
+                }}
                 className="h-8 w-full rounded-md border border-slate-200 pl-6 pr-2.5 text-sm focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-100"
               />
             </div>

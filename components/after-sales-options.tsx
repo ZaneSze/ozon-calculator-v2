@@ -5,10 +5,11 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { fillAfterSalesDetailExample, getAfterSalesIssue, getAfterSalesScenarioRates, isItemizedWhd, suggestAfterSalesLossRMB, type AfterSalesCase, type AfterSalesHandling, type AfterSalesSettings } from "@/lib/after-sales";
 import { getRiskAdjustedRubPerCny } from "@/lib/currency";
+import { getWhdDiscount, WHD_CONDITIONS, WHD_DISCOUNTS, WHD_MARKDOWN_URL } from "@/lib/whd-markdown";
 import { calculateListingCommission, getListingPriceContext } from "@/lib/listing-fees";
 import type { CalculationInput, CalculationResult } from "@/lib/types";
-import { calculateWhdResale, estimateWhdDisposalRUB, estimateWhdGeneralLogisticsRUB, estimateWhdStorageRUB, getWhdEstimateVolumeLiters,
-  getWhdResaleRate, WHD_COMMISSION_TABLE_URL, WHD_FREE_STORAGE_TABLE_URL, WHD_LOGISTICS_TABLE_URL, WHD_MAX_STORAGE_DAYS,
+import { calculateWhdResale, DEFAULT_WHD_SETTINGS, estimateWhdDisposalRUB, estimateWhdGeneralLogisticsRUB, estimateWhdStorageRUB, getWhdEstimateVolumeLiters,
+  getWhdResaleRate, matchWhdMarkdownCategory, WHD_COMMISSION_TABLE_URL, WHD_FREE_STORAGE_TABLE_URL, WHD_LOGISTICS_TABLE_URL, WHD_MAX_STORAGE_DAYS,
   WHD_NONSTANDARD_TABLE_URL, WHD_OZON_DELIVERY_RUB, WHD_PARTNER_DELIVERY_CAP_BEFORE_VAT_RUB, WHD_RETURNS_RULES_URL,
   WHD_STORAGE_RATES_RUB, type WhdResaleSettings } from "@/lib/whd-resale";
 
@@ -16,6 +17,7 @@ type WhdMoneyField = "salePriceRUB" | "commissionRUB" | "reverseLogisticsRUB" | 
   | "partnerPickupRUB" | "storageRUB" | "unsoldStorageRUB" | "disposalRUB" | "sellerPriceRUB";
 
 type AfterSalesReference = {
+  whdCategory?: string;
   volumeLiters?: number;
   retailRUB?: number;
   backendRUB?: number;
@@ -45,20 +47,31 @@ function WhdResaleFields({ id, settings = {}, rubPerCny, itemWeightGrams, refere
   onChange: (settings: WhdResaleSettings) => void;
 }) {
   const patch = (changes: Partial<WhdResaleSettings>) => onChange({ ...settings, ...changes });
+  const [chosenCategory, setCategory] = useState<string>();
+  const category = chosenCategory ?? settings.markdown?.category ?? reference.whdCategory ?? "";
+  const [condition, setCondition] = useState(settings.markdown?.condition ?? "");
+  const proposedDiscount = getWhdDiscount({ category, condition });
   const [commissionRate, setCommissionRate] = useState<number>();
   const [estimatedCommissionBackendRUB, setEstimatedCommissionBackendRUB] = useState<number>();
   const [storageGroup, setStorageGroup] = useState<string>(WHD_STORAGE_RATES_RUB[0].id);
   const [freeDays, setFreeDays] = useState<number>();
   const [soldDays, setSoldDays] = useState<number>();
-  const amount = (field: WhdMoneyField, label: string, hint: string, suggestion?: number) => (
+  const amount = (field: WhdMoneyField, label: string, hint: string, suggestion?: number, automatic = false) => (
     <div className="min-w-0 space-y-1">
       <Label htmlFor={`${id}-${field}`} className="text-xs">{label}</Label>
-      <Input id={`${id}-${field}`} type="number" min="0" step="0.01" value={settings[field] ?? ""} placeholder={suggestion?.toFixed(2)}
+      <Input id={`${id}-${field}`} type="number" min="0" step="0.01"
+        value={settings[field] ?? (automatic && suggestion !== undefined ? Number(suggestion.toFixed(2)) : "")} placeholder={suggestion?.toFixed(2)}
         aria-describedby={`${id}-${field}-hint`}
         onChange={(event) => patch({ [field]: Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : undefined })}
         className="h-9 tabular-nums" />
-      <p id={`${id}-${field}-hint`} className="text-xs leading-relaxed text-muted-foreground">{hint}</p>
-      {suggestion !== undefined && settings[field] === undefined && (
+      <p id={`${id}-${field}-hint`} className="text-xs leading-relaxed text-muted-foreground">
+        {automatic && (settings[field] !== undefined ? "已手填。" : suggestion !== undefined ? "自动计入。" : "")}{hint}
+      </p>
+      {automatic && settings[field] !== undefined && suggestion !== undefined && (
+        <Button type="button" size="xs" variant="outline" aria-label={`恢复${label}自动估算`}
+          onClick={() => patch({ [field]: undefined })}>恢复自动估算</Button>
+      )}
+      {!automatic && suggestion !== undefined && settings[field] === undefined && (
         <Suggestion label={label} unit="₽" amount={suggestion} onApply={(value) => patch({ [field]: value })} />
       )}
     </div>
@@ -74,17 +87,24 @@ function WhdResaleFields({ id, settings = {}, rubPerCny, itemWeightGrams, refere
   const storageTariff = WHD_STORAGE_RATES_RUB.find(({ id: option }) => option === storageGroup) ?? WHD_STORAGE_RATES_RUB[0];
   const soldStorageSuggestion = estimateWhdStorageRUB(reference.volumeLiters, storageTariff.rate, freeDays, soldDays);
   const unsoldStorageSuggestion = estimateWhdStorageRUB(reference.volumeLiters, storageTariff.rate, freeDays, WHD_MAX_STORAGE_DAYS);
-  const salePrice = settings.salePriceRUB;
+  const activeDiscount = getWhdDiscount(settings.markdown);
+  const salePrice = activeDiscount === undefined ? settings.salePriceRUB
+    : reference.retailRUB === undefined ? undefined : reference.retailRUB * (1 - activeDiscount / 100);
   const commissionBackend = estimatedCommissionBackendRUB ?? settings.sellerPriceRUB ?? reference.backendRUB;
   const commissionSuggestion = commissionRate !== undefined && commissionRate >= 0 && commissionRate <= 100
     && salePrice !== undefined && salePrice > 0 && commissionBackend !== undefined && commissionBackend > 0
     ? calculateListingCommission(getListingPriceContext(salePrice / rubPerCny, rubPerCny, {
       backendPriceRMB: commissionBackend / rubPerCny,
     }), commissionRate) * rubPerCny : undefined;
-  const quote = calculateWhdResale(settings, rubPerCny, itemWeightGrams);
+  const quote = calculateWhdResale(settings, rubPerCny, itemWeightGrams, reference.retailRUB, reference.volumeLiters);
   return (
     <div className="space-y-2 rounded border border-border bg-secondary px-2 py-2">
       <p className="text-xs leading-relaxed text-muted-foreground">成功再售数 ÷ 已进入 WHD 的商品数。无数据建议用 0% 估算无回收。逆向入仓含收货和检查，两个分支共用，只扣一次。</p>
+      <label className="flex min-h-8 cursor-pointer items-center gap-2 text-xs">
+        <input type="checkbox" className="size-4 accent-primary" checked={settings.autoLogistics === true}
+          onChange={(event) => patch({ autoLogistics: event.target.checked })} />
+        按单件包装体积自动估算 WHD 物流费
+      </label>
       <div className="grid grid-cols-2 gap-2">
         <div className="min-w-0 space-y-1">
           <Label htmlFor={`${id}-resaleRate`} className="text-xs">预计成功再售率 (%)</Label>
@@ -92,14 +112,41 @@ function WhdResaleFields({ id, settings = {}, rubPerCny, itemWeightGrams, refere
             onChange={(event) => patch({ resaleRate: Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : 0 })}
             className="h-9 tabular-nums" />
         </div>
-        {amount("reverseLogisticsRUB", "WHD 逆向入仓费（₽）", logisticsHint, logisticsReference)}
+        {amount("reverseLogisticsRUB", "WHD 逆向入仓费（₽）", logisticsHint, logisticsReference, settings.autoLogistics)}
       </div>
       {resaleRate > 0 && (
         <>
+          <details className="rounded border border-border px-2 py-1 text-xs">
+            <summary className="cursor-pointer py-1 font-medium">按类目和预计成色估算再售价</summary>
+            <div className="grid grid-cols-2 gap-2 py-2">
+              <label>WHD 减价类目
+                <select className="mt-1 h-9 w-full rounded border border-input bg-card" value={category} onChange={(e) => setCategory(e.target.value)}>
+                  <option value="">请选择</option>
+                  {Object.keys(WHD_DISCOUNTS).map((name) => <option key={name}>{name}</option>)}
+                </select>
+              </label>
+              <label>预计成色
+                <select className="mt-1 h-9 w-full rounded border border-input bg-card" value={condition} onChange={(e) => setCondition(e.target.value)}>
+                  <option value="">请选择</option>
+                  {WHD_CONDITIONS.map((name) => <option key={name}>{name}</option>)}
+                </select>
+              </label>
+              <p className="col-span-2 text-muted-foreground">{chosenCategory === undefined && !settings.markdown && reference.whdCategory ? "已按商品类目同名匹配折扣组。" : ""}以目标售价代表原商品当时含促销的价格。采用后，再售价和 VAT 随售价反推联动。仓库按实际成色定级。</p>
+              {proposedDiscount !== undefined && <div className="col-span-2 space-y-1">
+                <p>建议减价 {proposedDiscount}%{reference.retailRUB ? `，预计含税再售价 ₽${(reference.retailRUB * (1 - proposedDiscount / 100)).toFixed(2)}` : "，填入目标售价后可预览金额"}</p>
+                <Button type="button" size="xs" variant="outline" onClick={() => patch({ markdown: { category, condition } })}>采用折扣并跟随原价</Button>
+              </div>}
+              <a className="col-span-2 text-primary underline" href={WHD_MARKDOWN_URL} target="_blank" rel="noreferrer">Ozon 官方减价规则与成色表</a>
+            </div>
+          </details>
           <div className="grid grid-cols-2 gap-2">
-            {amount("salePriceRUB", "二次成交价（₽，含税）", "首单目标售价可作成色正常的参考。预计会减价时填减价后的含税实售价。VAT 自动按 22÷122 拆分。", reference.retailRUB)}
+            {settings.markdown ? <div className="space-y-1 text-xs">
+              <p className="font-medium">二次成交价（₽，含税）</p>
+              <p>{salePrice === undefined ? "待估" : `₽${salePrice.toFixed(2)}`} · {settings.markdown.condition} · 减价 {activeDiscount}%</p>
+              <Button type="button" size="xs" variant="outline" onClick={() => patch({ markdown: undefined })}>改用手填再售价</Button>
+            </div> : amount("salePriceRUB", "二次成交价（₽，含税）", "可手填含税实售价，或在上方采用类目成色折扣。VAT 按 22÷122 拆分。", reference.retailRUB)}
             {amount("commissionRUB", "WHD 佣金（₽）", "按 WHD 专用类目与价格档查表，或填已知扣款。", commissionSuggestion)}
-            {amount("resaleLogisticsRUB", "WHD 转售物流费（₽）", logisticsHint, logisticsReference)}
+            {amount("resaleLogisticsRUB", "WHD 转售物流费（₽）", logisticsHint, logisticsReference, settings.autoLogistics)}
             <div className="min-w-0 space-y-1">
               <Label htmlFor={`${id}-pickup`} className="text-xs">配送至取货点</Label>
               <Select value={settings.pickup ?? ""} onValueChange={(pickup) => patch({ pickup: pickup as WhdResaleSettings["pickup"] })}>
@@ -152,7 +199,7 @@ function WhdResaleFields({ id, settings = {}, rubPerCny, itemWeightGrams, refere
             {amount("unsoldStorageRUB", "未售出付费仓储（₽，选填）", "留空暂按 0。未售出可按最长 120 天减免费期估算。")}
             {amount("disposalRUB", "未售出销毁费（₽，可覆盖）", disposal === undefined
               ? "等待商品实重，或者手填销毁费用。"
-              : `留空自动计 ₽${disposal.toFixed(2)}。普通自动销毁 ₽25/kg，最低 ₽25、最高 ₽125。`)}
+              : "按商品实重估算普通自动销毁，₽25/kg，最低 ₽25、最高 ₽125。", disposal, true)}
           </div>
           {specialDisposal !== undefined && settings.disposalRUB === undefined && (
             <div className="space-y-1">
@@ -255,7 +302,7 @@ function AfterSalesFields({ id, label, details = {}, rubPerCny, itemWeightGrams,
   const itemizedWhd = isItemizedWhd(details);
   const chooseHandling = (handling: AfterSalesHandling) => {
     const useNewWhd = handling === "local-resale" && !details.whd && details.recoveryRMB === undefined;
-    patch(useNewWhd ? { handling, whdMode: "itemized", whd: { resaleRate: 0 } } : { handling });
+    patch(useNewWhd ? { handling, whdMode: "itemized", whd: { ...DEFAULT_WHD_SETTINGS } } : { handling });
   };
   const manualLossSuggestion = cancelled ? reference.cancelledLossRMB : reference.sentLossRMB;
 
@@ -311,7 +358,7 @@ function AfterSalesFields({ id, label, details = {}, rubPerCny, itemWeightGrams,
         <>
           <div role="group" aria-label={`${label}的 WHD 测算方式`} className="grid grid-cols-2 gap-2">
             <Button type="button" variant="segmented" size="sm" data-active={itemizedWhd} aria-pressed={itemizedWhd}
-              onClick={() => patch({ whdMode: "itemized", whd: details.whd ?? { resaleRate: 0 } })}>按 WHD 费用拆算</Button>
+              onClick={() => patch({ whdMode: "itemized", whd: details.whd ?? { ...DEFAULT_WHD_SETTINGS } })}>按 WHD 费用拆算</Button>
             <Button type="button" variant="segmented" size="sm" data-active={!itemizedWhd} aria-pressed={!itemizedWhd}
               onClick={() => patch({ whdMode: "net" })}>手填净回收</Button>
           </div>
@@ -360,11 +407,13 @@ export function AfterSalesOptions({ input, costs, sentLossReady, onChange }: {
     },
   };
   const settings = input.afterSales ?? legacy;
-  const issue = getAfterSalesIssue(input.afterSales, input.weight);
+  const volumeLiters = getWhdEstimateVolumeLiters(input.length, input.width, input.height);
+  const issue = getAfterSalesIssue(input.afterSales, input.weight, volumeLiters);
   const rubPerCny = getRiskAdjustedRubPerCny(input.exchangeRate, input.exchangeRateBuffer);
   const positivePrice = (value: number) => Number.isFinite(value) && value > 0 ? value : undefined;
   const reference: AfterSalesReference = {
-    volumeLiters: getWhdEstimateVolumeLiters(input.length, input.width, input.height),
+    whdCategory: matchWhdMarkdownCategory(input.primaryCategory, input.secondaryCategory, input.tertiaryCategory),
+    volumeLiters,
     retailRUB: positivePrice(input.targetPriceRMB * input.exchangeRate),
     backendRUB: positivePrice((input.listingFees?.backendPriceRMB ?? input.targetPriceRMB) * input.exchangeRate),
     sentLossRMB: costs && sentLossReady ? suggestAfterSalesLossRMB(costs, false, rubPerCny) : undefined,
@@ -376,18 +425,32 @@ export function AfterSalesOptions({ input, costs, sentLossReady, onChange }: {
   return (
     <div className="space-y-2 rounded-md border border-border bg-secondary p-2.5">
       <p className="text-xs font-semibold">售后预估</p>
-      <div role="group" aria-label="售后测算模式" className="grid grid-cols-2 gap-2">
-        {([["overall", "总体售后预估"], ["detailed", "精细测算"]] as const).map(([mode, label]) => (
+      <div role="group" aria-label="售后测算模式" className="grid grid-cols-3 gap-1.5">
+        {([["universal", "通用预估"], ["overall", "总体售后预估"], ["detailed", "精细测算"]] as const).map(([mode, label]) => (
           <Button key={mode} type="button" size="sm" variant="segmented" className="h-10 min-w-0 px-1.5 text-xs"
             data-active={settings.mode === mode} aria-pressed={settings.mode === mode}
             onClick={() => onChange({ ...settings, mode })}>{label}</Button>
         ))}
       </div>
       <p className="text-xs leading-relaxed text-muted-foreground">
-        {input.afterSales ? "比例按下单量填写，同一订单只计一次。两种模式各自保留设置。"
+        {input.afterSales ? "比例按原始下单量填写，同一订单只计一次。各模式分别保存设置。"
           : "当前沿用原退损估算。选择模式或编辑下方设置后，按下单量预估售后。"}
       </p>
-      {settings.mode === "overall" ? (
+      {settings.mode === "universal" ? (
+        <div className="space-y-2 rounded border border-border bg-card p-2.5 text-xs">
+          <Label htmlFor="universal-return-rate">总售后率 (%)</Label>
+          <Input id="universal-return-rate" type="number" className="h-9" min="0" max="99.99" step="0.01" value={settings.universalRate ?? 10}
+            onChange={(e) => onChange({ ...settings, universalRate: Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : undefined })} />
+          <p className="text-muted-foreground">默认 10% 为上架测算假设。统一按已发货、正常清关、商品无回收估算，包含已估的采购、履约、卖家税费和 CPC。</p>
+          <p>每笔售后净损失 <b>{(settings.universalLossRMB ?? reference.sentLossRMB)?.toFixed(2) ?? "待估"} 元</b></p>
+          <details><summary className="cursor-pointer py-1">手填平均净损失</summary>
+            <Label htmlFor="universal-loss">每笔售后净损失（¥，含 CPC）</Label>
+            <Input id="universal-loss" type="number" className="my-1 h-9" min="0" step="0.01" placeholder="留空按商品成本估算"
+              value={settings.universalLossRMB ?? ""} onChange={(e) => onChange({ ...settings, universalLossRMB: Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : undefined })} />
+            <p className="text-muted-foreground">填入平均金额后用于全部售后。多件装按整单分摊，清空后恢复自动估算。</p>
+          </details>
+        </div>
+      ) : settings.mode === "overall" ? (
         <>
           <div role="group" aria-label="总体售后率情景" className="grid grid-cols-3 gap-1.5">
             {scenarios.map(({ id, label, rate }) => (

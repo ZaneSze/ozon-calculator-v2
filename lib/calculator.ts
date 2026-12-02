@@ -29,6 +29,7 @@ import { calculateOglServiceFee, getLogisticsMode } from "./ogl";
 import { calculateImportVat, compareVatThreshold, importVatBands, importTaxPendingMessage, isImportTaxPending, type ImportVatInput } from "./import-vat";
 import { getShippingEdgeChecks, getShippingValueRange } from "./shipping-eligibility";
 import { afterSalesLossLine, estimateAfterSales, getAfterSalesIssue, getWhdPriceIssue, requiresWhdWarehouse, WHD_MIN_PRICE_RUB } from "./after-sales";
+import { getWhdEstimateVolumeLiters } from "./whd-resale";
 import { calculateListingCommission, calculateListingElectronicFee, getListingCommissionBands, getListingElectronicFeeBands, getListingPriceContext, usesBackendShippingValue } from "./listing-fees";
 
 // 佣金按卢布分取整。用真实查档的边界拆分，可覆盖费率反向跳变及费率表的空档。
@@ -94,7 +95,9 @@ function getInputCpaShare(input: CalculationInput) {
 type ReversePriceResult = { priceRMB: number; commissionRate: number; channelId?: string; netProfit?: number; realizedMargin?: number; error?: string };
 
 function reversePriceByBands(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channel?: ShippingChannel, enforceValueLimits = false, storefrontScale = 100, minimumPriceRMB = 0): ReversePriceResult {
-  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight);
+  if (input.purchaseCostMissing) return { priceRMB: 0, commissionRate: 0, error: "请填写采购成本，确认免费时填 0" };
+  const itemVolumeLiters = getWhdEstimateVolumeLiters(input.length, input.width, input.height);
+  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight, itemVolumeLiters);
   if (afterSalesIssue) return { priceRMB: 0, commissionRate: 0, error: afterSalesIssue };
   const rate = input.exchangeRate;
   if (!Number.isFinite(rate) || rate <= 0) return { priceRMB: 0, commissionRate: 0, error: "反推售价需要有效汇率" };
@@ -157,6 +160,7 @@ function reversePriceByBands(targetMargin: number, input: CalculationInput, comm
             const { successShare, loss } = afterSalesLossLine(input.afterSales, {
               rubPerCny: rate,
               itemWeightGrams: input.weight,
+              itemVolumeLiters,
               productAndPacking: sellerFixed,
               shipping: transport,
               advertising: { rate: variableCpc, fixed: fixedCpc },
@@ -214,7 +218,7 @@ function needsImportVatPricing(input: CalculationInput) {
 }
 
 function reverseAcrossChannels(targetMargin: number, input: CalculationInput, commission: CategoryCommission, channels: ShippingChannel[], minimumPriceRMB = 0) {
-  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight);
+  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight, getWhdEstimateVolumeLiters(input.length, input.width, input.height));
   if (afterSalesIssue) return { priceRMB: 0, commissionRate: 0, error: afterSalesIssue };
   const backend = getListingPriceContext(0, input.exchangeRate, input.listingFees, input.quoteExchangeRate);
   const fixedWhdIssue = backend.explicitBackendPrice ? getWhdPriceIssue(input.afterSales, backend.backendPriceRUB) : null;
@@ -613,16 +617,19 @@ export function reversePriceFromMargin(
   shippingChannels?: ShippingChannel[],
   minimumPriceRMB = 0,
 ): ReversePriceResult {
+  if (input.purchaseCostMissing) return { priceRMB: 0, commissionRate: 0, error: "请填写采购成本，确认免费时填 0" };
   const margin = normalizeTargetMarginPercent(targetMarginPercent);
   const activeCommission = getPlanningCommission(input, commission) ?? commission;
-  if (shippingChannels && !shippingChannel) {
-    return reverseAcrossChannels(margin, input, activeCommission, shippingChannels, minimumPriceRMB);
+  if (shippingChannels) {
+    let candidates = shippingChannels;
+    if (shippingChannel) {
+      candidates = getLogisticsMode(shippingChannel) === "OGL"
+        ? shippingChannels.filter((channel) => getLogisticsMode(channel) === "OGL" && channel.serviceLevel === shippingChannel.serviceLevel)
+        : shippingChannels.filter((channel) => channel.id === shippingChannel.id);
+    }
+    return reverseAcrossChannels(margin, input, activeCommission, candidates, minimumPriceRMB);
   }
-  if (shippingChannels && shippingChannel && getLogisticsMode(shippingChannel) === "OGL") {
-    const groups = shippingChannels.filter((channel) => getLogisticsMode(channel) === "OGL" && channel.serviceLevel === shippingChannel.serviceLevel);
-    return reverseAcrossChannels(margin, input, activeCommission, groups, minimumPriceRMB);
-  }
-  return reversePriceByBands(margin, input, activeCommission, shippingChannel, Boolean(shippingChannels), 100, minimumPriceRMB);
+  return reversePriceByBands(margin, input, activeCommission, shippingChannel, false, 100, minimumPriceRMB);
 }
 
 /**
@@ -1021,16 +1028,14 @@ export function calculateProfitCurve(
  */
 export function getMultiItemParcel(input: CalculationInput, count: number) {
   const entered = input.multiItemParcel;
-  const edges = [entered?.length, entered?.width, entered?.height];
-  const hasDimensions = edges.every((edge) => typeof edge === "number" && Number.isFinite(edge) && edge > 0);
+  const measured = (value?: number): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
   const fallback = [input.length, input.width, input.height].sort((a, b) => b - a);
-  const hasWeight = typeof entered?.weight === "number" && Number.isFinite(entered.weight) && entered.weight > 0;
   return {
-    length: hasDimensions ? entered!.length! : fallback[0],
-    width: hasDimensions ? entered!.width! : fallback[1],
-    height: hasDimensions ? entered!.height! : fallback[2] * count,
-    weight: hasWeight ? entered!.weight! : input.weight * count,
-    estimated: !hasDimensions || !hasWeight,
+    length: measured(entered?.length) ? entered.length : fallback[0],
+    width: measured(entered?.width) ? entered.width : fallback[1],
+    height: measured(entered?.height) ? entered.height : fallback[2] * count,
+    weight: measured(entered?.weight) ? entered.weight : input.weight * count,
+    estimated: ![entered?.length, entered?.width, entered?.height, entered?.weight].every(measured),
   };
 }
 
@@ -1042,16 +1047,23 @@ export function calculateMultiItemProfit(
 ) {
   const normalizedItemCount = Math.max(1, Math.floor(Number.isFinite(itemCount) ? itemCount : 1));
   const parcel = normalizedItemCount > 1 ? getMultiItemParcel(input, normalizedItemCount) : { ...input, estimated: false };
+  if (input.purchaseCostMissing) return { error: "请填写采购成本，确认免费时填 0", estimated: parcel.estimated } as const;
   if (!Number.isFinite(input.targetPriceRMB) || input.targetPriceRMB <= 0 || !Number.isFinite(input.exchangeRate) || input.exchangeRate <= 0) {
     return { error: "多件装测算需要有效售价和汇率", estimated: parcel.estimated } as const;
   }
   const pricing = getListingPriceContext(input.targetPriceRMB, input.exchangeRate, input.listingFees, input.quoteExchangeRate);
   const backend = usesBackendShippingValue(shippingChannel);
-  const weight = getChargeableWeight(parcel.length, parcel.width, parcel.height, parcel.weight, shippingChannel);
+  const weight = parseBillingWeight(shippingChannel, parcel.length, parcel.width, parcel.height, parcel.weight);
+  const needsDimensions = weight.divisor > 0 || [shippingChannel.maxLength, shippingChannel.maxWidth,
+    shippingChannel.maxHeight, shippingChannel.maxSumDimension].some((limit) => normalizeShippingLimit(limit) !== undefined);
+  if (!Number.isFinite(parcel.weight) || parcel.weight <= 0 || (needsDimensions &&
+    [parcel.length, parcel.width, parcel.height].some((edge) => !Number.isFinite(edge) || edge <= 0))) {
+    return { error: "请补全商品或整箱实重与渠道所需的包装尺寸", estimated: parcel.estimated } as const;
+  }
   const constraints = [
     ...evaluateWeightInterceptions(parcel.weight, shippingChannel, {}),
     ...evaluateDimensionInterceptions(parcel.length, parcel.width, parcel.height, shippingChannel, {}),
-    ...evaluateVolumetricWeightInterceptions(weight.volumetric, shippingChannel, {}),
+    ...evaluateVolumetricWeightInterceptions(weight.volumetricWeight, shippingChannel, {}),
     ...evaluateValueInterceptions(
       (backend ? pricing.backendPriceRMB : pricing.salePriceRUB / pricing.quoteRate) * normalizedItemCount,
       (backend ? pricing.backendPriceRUB : pricing.salePriceRUB) * normalizedItemCount,
@@ -1061,7 +1073,7 @@ export function calculateMultiItemProfit(
   if (input.hasBattery && !shippingChannel.batteryAllowed || input.hasLiquid && !shippingChannel.liquidAllowed || constraints.length) {
     return { error: constraints[0]?.details ?? constraints[0]?.message ?? "所选渠道不支持该多件装货物", estimated: parcel.estimated } as const;
   }
-  const transportPerItem = calculateShippingCost(shippingChannel, weight.chargeable) / normalizedItemCount;
+  const transportPerItem = calculateShippingCost(shippingChannel, weight.billingWeight) / normalizedItemCount;
   const quote = calculatePriceQuote(input, commission, shippingChannel, { itemCount: normalizedItemCount, transportPerItem, weightGrams: parcel.weight });
   const taxIssue = importTaxPendingMessage(quote.importVat.basis);
   const estimateIssue = quote.afterSalesIssue;
@@ -1544,10 +1556,12 @@ export function calculatePriceQuote(
   const total = costBeforeTax + taxes.vatPayable + taxes.corporateTax;
   const netProfit = taxes.afterTaxNetProfit;
   // 签收扣款和按下单量加权的售后结果分开列示。
-  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight) ?? getWhdPriceIssue(input.afterSales, pricing.backendPriceRUB);
+  const itemVolumeLiters = getWhdEstimateVolumeLiters(input.length, input.width, input.height);
+  const afterSalesIssue = getAfterSalesIssue(input.afterSales, input.weight, itemVolumeLiters) ?? getWhdPriceIssue(input.afterSales, pricing.backendPriceRUB);
   const afterSales = input.afterSales && !afterSalesIssue ? estimateAfterSales(input.afterSales, {
     rubPerCny: rate,
     itemWeightGrams: input.weight,
+    itemVolumeLiters,
     orderItemCount: count,
     productAndPacking: sellerSelfPaid,
     shipping: internationalShipping,
@@ -1596,7 +1610,7 @@ export function findBreakEvenSettlementRate(input: CalculationInput, commission:
     const scenario = calculateSettlementScenario(input, commission, channel, rate);
     return scenario.pendingTax || scenario.afterSalesIssue ? NaN : scenario.profit;
   };
-  if (getAfterSalesIssue(input.afterSales, input.weight)) return null;
+  if (getAfterSalesIssue(input.afterSales, input.weight, getWhdEstimateVolumeLiters(input.length, input.width, input.height))) return null;
   let lower = normalizeRubPerCny(input.exchangeRate);
   if (!(profitAt(lower) > 0)) return null;
   let upper = lower * 2;

@@ -105,6 +105,7 @@ export interface CalculationInput {
   
   // 成本参数
   purchaseCost: number; // RMB
+  purchaseCostMissing?: boolean; // 清空采购价后等待输入；显式 0 表示已知零成本
   domesticShipping: number; // RMB
   packagingFee: number; // RMB
   listingFees?: ListingFeeSettings & {

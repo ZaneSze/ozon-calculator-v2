@@ -4,6 +4,7 @@ import { calculateImportVat, isImportTaxPending } from "./import-vat";
 import { getShippingValueRange } from "./shipping-eligibility";
 import { usesBackendShippingValue } from "./listing-fees";
 import { getAfterSalesIssue } from "./after-sales";
+import { getWhdEstimateVolumeLiters } from "./whd-resale";
 import type { CalculationInput, CategoryCommission, ShippingChannel } from "./types";
 
 export interface PricingOption {
@@ -97,7 +98,8 @@ export function calculatePricingRecommendations(
   const settlement = asSettlementInput(input.targetPriceRMB);
   const pendingTax = isImportTaxPending(calculateImportVat(settlement, settlement.targetPriceRMB).basis);
   const empty = { targetMargin: target, current: null, recommended: null, keepLowerTier: null, higherTierTarget: null, boundary: null, pendingTax };
-  if (getAfterSalesIssue(input.afterSales, input.weight) || !eligibleChannels.length) return empty;
+  if (input.purchaseCostMissing || getAfterSalesIssue(input.afterSales, input.weight,
+    getWhdEstimateVolumeLiters(input.length, input.width, input.height)) || !eligibleChannels.length) return empty;
 
   const ranges = eligibleChannels.map((channel) => getPriceRange(channel, input.valueLimitCurrency, rate, input.listingFees?.backendPriceRMB))
     .filter((range): range is ChannelRange => range !== null);
@@ -157,8 +159,7 @@ export function calculatePricingRecommendations(
   changePoints.forEach((start, i) => {
     const next = changePoints[i + 1];
     const firstInBand = bestAt(start / 100);
-    if (!firstInBand) return; // 可能存在档位空隙，保留上一个可发价供比较。
-    if (previous && previous.channelId !== firstInBand.channelId) {
+    if (firstInBand && previous && previous.channelId !== firstInBand.channelId) {
       const shippingIncrease = firstInBand.shippingFee - previous.shippingFee;
       if (shippingIncrease >= 0.005) boundaries.push({
         before: previous,
@@ -168,7 +169,11 @@ export function calculatePricingRecommendations(
         netProfitChange: firstInBand.netProfit - previous.netProfit,
       });
     }
-    previous = next === undefined ? null : bestAt((next - 1) / 100);
+    // 某一档起点可能不满足 WHD 门槛，但末端仍可发。跨纯货值空档时保留上一可发价。
+    if (next !== undefined) {
+      const endOfBand = bestAt((next - 1) / 100);
+      if (endOfBand || firstInBand) previous = endOfBand;
+    }
   });
 
   const references = [input.targetPriceRMB, recommended?.priceRMB ?? 0].filter((price) => Number.isFinite(price) && price > 0);

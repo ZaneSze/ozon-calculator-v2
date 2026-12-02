@@ -3,8 +3,8 @@ const { loadTsModule } = require("./ts-module-loader");
 
 const { DEFAULT_AFTER_SALES, afterSalesLossLine, estimateAfterSales, fillAfterSalesDetailExample,
   getAfterSalesIssue, getWhdPriceIssue, requiresWhdWarehouse, suggestAfterSalesLossRMB } = loadTsModule("lib/after-sales.ts");
-const { calculateWhdResale, estimateWhdDisposalRUB, estimateWhdGeneralLogisticsRUB,
-  estimateWhdStorageRUB, getWhdEstimateVolumeLiters, getWhdResaleIssue } = loadTsModule("lib/whd-resale.ts");
+const { calculateWhdResale, DEFAULT_WHD_SETTINGS, estimateWhdDisposalRUB, estimateWhdGeneralLogisticsRUB,
+  estimateWhdStorageRUB, getWhdEstimateVolumeLiters, getWhdResaleIssue, matchWhdMarkdownCategory } = loadTsModule("lib/whd-resale.ts");
 
 function near(actual, expected, label) {
   assert.ok(Math.abs(actual - expected) < 1e-8, `${label}: ${actual} != ${expected}`);
@@ -71,6 +71,25 @@ const whd = {
   pickup: "ozon", storageRUB: 15, unsoldStorageRUB: 5, disposalRUB: 25,
 };
 const noResale = { resaleRate: 0, reverseLogisticsRUB: 70 };
+assert.equal(matchWhdMarkdownCategory("电子产品", " 智能手机和平板电脑 "), "智能手机和平板电脑");
+assert.equal(matchWhdMarkdownCategory("配饰", "珠宝"), undefined, "类目映射有歧义时等用户选择");
+assert.equal(matchWhdMarkdownCategory("手机壳", "平板配件"), undefined, "近义词不自动映射");
+// 自动预填直接参与报价。每件尺寸或汇率变化时重算，手填（含 0）和旧配置使用原口径。
+const defaultWhdCase = { mode: "detailed", returned: { rate: 10, handling: "local-resale", whd: DEFAULT_WHD_SETTINGS } };
+assert.match(getAfterSalesIssue(defaultWhdCase, 500), /尺寸/);
+assert.equal(getAfterSalesIssue(defaultWhdCase, 500, .384), null);
+const autoWhd = estimateAfterSales(defaultWhdCase, { ...costs, itemVolumeLiters: .384 }, 120, 30).whdResales[0];
+near(autoWhd.reverseLogisticsRUB, 63, "按单件体积自动带入入仓费");
+near(autoWhd.netRecoveryRUB, -88, "0% 再售只计入仓和普通销毁");
+near(calculateWhdResale(DEFAULT_WHD_SETTINGS, 11, 500, 1200, 4).netRecoveryRMB,
+  -(78 + 25) / 11, "体积与汇率变化后重算");
+const sellAuto = { ...whd, autoLogistics: true, reverseLogisticsRUB: undefined, resaleLogisticsRUB: undefined };
+near(calculateWhdResale(sellAuto, 10, 500, 1200, .384).netRecoveryRUB, 1000 - 150 - 63 - 63 - 25 - 15, "售出分支各计一段物流");
+near(calculateWhdResale({ ...sellAuto, reverseLogisticsRUB: 0, resaleLogisticsRUB: 14 }, 10, 500, 1200, 4).reverseLogisticsRUB,
+  0, "手填免费生效");
+assert.equal(getWhdResaleIssue({ ...sellAuto, reverseLogisticsRUB: 0, resaleLogisticsRUB: 14 }, 500), null);
+assert.match(getWhdResaleIssue({ ...sellAuto, commissionRUB: undefined }, 500, .384), /佣金/);
+assert.match(getWhdResaleIssue({ ...sellAuto, autoLogistics: undefined }, 500, .384), /逆向入仓费/);
 assert.match(getWhdResaleIssue(noResale), /实重或未售出销毁费/, "无重量和销毁费时禁止以零替代");
 assert.equal(calculateWhdResale(noResale, 10), undefined);
 assert.equal(getWhdResaleIssue(noResale, 500), null, "可用实重估算销毁费时只需输入逆向费");

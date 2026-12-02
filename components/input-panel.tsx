@@ -64,6 +64,8 @@ interface InputPanelProps {
   pricingTargetMargin: number;
   onPricingTargetChange: (target: number) => void;
   onApplyTwentyPercent: () => void;
+  suggestedPriceRMB?: number;
+  onUseSuggestedPrice: () => void;
   onOpenPricingRecommendations: () => void;
   onReset?: () => void; // 一键重置回调
   calculatedCosts: CalculationResult["costs"];
@@ -220,7 +222,7 @@ function Section({
   );
 }
 
-export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, onOpenPricingRecommendations, onReset, adRiskControl, calculatedCosts, afterSalesSentLossReady, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
+export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, suggestedPriceRMB, onUseSuggestedPrice, onOpenPricingRecommendations, onReset, adRiskControl, calculatedCosts, afterSalesSentLossReady, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
   const { getCategories } = useDataHub();
   const categories = useMemo(() => getCategories(), [getCategories]);
   const [categorySearch, setCategorySearch] = useState("");
@@ -416,6 +418,7 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
               }
             }}>
             <Label htmlFor="category-search" className="text-xs font-semibold">类目搜索</Label>
+            <p className="text-xs text-muted-foreground">首次预填的类目、规格和采购价为试算示例，请按当前商品核对。</p>
             <Input id="category-search"
               ref={categorySearchInputRef}
               type="text"
@@ -650,7 +653,7 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
       <Section
         id="cost"
         title="采购与履约成本"
-        summary={`采购 ¥${input.purchaseCost || 0} · ${input.afterSales ? (input.afterSales.mode === "detailed" ? "精细售后" : "总体售后") : `退货 ${input.returnRate || 0}%`} · 提现${input.withdrawalFee}%`}
+        summary={`采购 ¥${input.purchaseCost || 0} · ${input.afterSales ? ({ universal: "通用售后", detailed: "精细售后", overall: "总体售后" }[input.afterSales.mode]) : `退货 ${input.returnRate || 0}%`} · 提现${input.withdrawalFee}%`}
         icon={<DollarSign className="h-4 w-4" />}
         openSections={openSections}
         setOpenSections={setOpenSections}
@@ -664,8 +667,13 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
                 type="number"
                 min="0"
                 step="0.01"
-                value={numberInputValue(input.purchaseCost)}
-                onChange={(e) => updateField("purchaseCost", parseFloat(e.target.value) || 0)}
+                value={input.purchaseCostMissing ? "" : numberInputValue(input.purchaseCost)}
+                placeholder="填写实价，免费填 0"
+                onChange={(e) => {
+                  const price = e.currentTarget.valueAsNumber;
+                  const missing = !Number.isFinite(price) || price < 0;
+                  onInputChange({ ...input, purchaseCost: missing ? 0 : price, purchaseCostMissing: missing });
+                }}
                 className="h-8 text-sm tabular-nums"
               />
             </div>
@@ -1108,6 +1116,12 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
       >
         <div className="space-y-2.5">
           {/* 三种货币输入统一折为人民币后参与利润计算 */}
+          {suggestedPriceRMB !== undefined && (
+            <div className="flex items-center justify-between gap-2 rounded-md bg-accent px-2 py-1.5 text-xs">
+              <span>目标 {pricingTargetMargin}% · 最低达标价 <b>¥{suggestedPriceRMB.toFixed(2)}</b></span>
+              <Button type="button" size="xs" variant="outline" onClick={onUseSuggestedPrice}>填入建议价</Button>
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
               <Label htmlFor="target-price-rmb" className="text-xs font-semibold">目标售价 (RMB)</Label>

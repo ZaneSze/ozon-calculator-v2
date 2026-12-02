@@ -119,7 +119,6 @@ export function Dashboard({
     [input.exchangeRateBuffer, input.targetPriceRMB]
   );
 
-  const [pendingSelectedTier, setPendingSelectedTier] = useState<{ index: number; priceRMB: number } | null>(null);
   const [customDropPercent, setCustomDropPercent] = useState(0);
 
   const settlementInput = useMemo(() => ({
@@ -221,41 +220,30 @@ export function Dashboard({
         : { label: "可进入测试", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
 
   const recommendedTierIndex = useMemo(() => {
-    const direct = sixTierPricing.findIndex((tier) => !tier.disabled && (tier.label.includes("常规") || tier.label.includes("推荐")));
-    if (direct >= 0) return direct;
-    const fallback = sixTierPricing.findIndex((tier) => !tier.disabled && tier.profitMargin >= 20);
-    return fallback >= 0 ? fallback : Math.max(0, Math.min(2, sixTierPricing.length - 1));
-  }, [sixTierPricing]);
+    if (!pricingRecommendations) return -1;
+    return sixTierPricing.findIndex((tier) => !tier.disabled && (tier.realizedMargin ?? tier.profitMargin) + 1e-7 >= pricingRecommendations.targetMargin);
+  }, [sixTierPricing, pricingRecommendations]);
 
   const selectedTierIndex = useMemo(() => {
-    return sixTierPricing.findIndex((tier) => !tier.disabled && Math.abs(tier.priceRMB - input.targetPriceRMB) <= 0.01);
+    return sixTierPricing.findIndex((tier) => !tier.disabled && Math.round(tier.priceRMB * 100) === Math.round(input.targetPriceRMB * 100));
   }, [input.targetPriceRMB, sixTierPricing]);
 
-  useEffect(() => {
-    if (!pendingSelectedTier) return;
-    const pendingTier = sixTierPricing[pendingSelectedTier.index];
-    if (!pendingTier || Math.abs(pendingSelectedTier.priceRMB - input.targetPriceRMB) <= 0.01) {
-      setPendingSelectedTier(null);
-    }
-  }, [input.targetPriceRMB, pendingSelectedTier, sixTierPricing]);
-
-  const displaySelectedTierIndex = pendingSelectedTier?.index ?? selectedTierIndex;
+  const displaySelectedTierIndex = selectedTierIndex;
   const [focusedTierIndex, setFocusedTierIndex] = useState<number | null>(null);
 
   const activeFocusIndex = useMemo(() => {
-    if (focusedTierIndex !== null && sixTierPricing[focusedTierIndex]) return focusedTierIndex;
+    if (focusedTierIndex !== null && sixTierPricing[focusedTierIndex] && !sixTierPricing[focusedTierIndex].disabled) return focusedTierIndex;
     if (displaySelectedTierIndex >= 0 && sixTierPricing[displaySelectedTierIndex]) return displaySelectedTierIndex;
-    return recommendedTierIndex;
+    return recommendedTierIndex >= 0 ? recommendedTierIndex : sixTierPricing.findIndex((tier) => !tier.disabled);
   }, [displaySelectedTierIndex, focusedTierIndex, recommendedTierIndex, sixTierPricing]);
 
-  const focusedTier = sixTierPricing[activeFocusIndex] ?? sixTierPricing[0];
+  const focusedTier = sixTierPricing[activeFocusIndex];
   const focusedOzonPricing = focusedTier && !focusedTier.disabled
     ? calculateOzonPricing(focusedTier.priceRMB, E, input.pricingSettings)
     : null;
 
   const applyTierPrice = useCallback((index: number, priceRMB: number, channelId?: string) => {
     setFocusedTierIndex(index);
-    setPendingSelectedTier({ index, priceRMB });
     onApplyPrice?.(priceRMB, channelId);
   }, [onApplyPrice]);
 
@@ -730,7 +718,7 @@ export function Dashboard({
               <span>每笔下单预计净利 <b className={getFinanceTextClass(profitEstimateIssue ? undefined : result.afterSales.netProfit)}>{profitEstimateIssue ? "待估" : `¥${result.afterSales.netProfit.toFixed(2)}`}</b></span>
               <span>售后调整后利润率 <b>{profitEstimateIssue ? "待估" : `${result.afterSales.profitMargin.toFixed(2)}%`}</b></span>
             </div>
-            {result.afterSales.caseLosses.filter(({ rate }) => rate > 0).map(({ id, label, rate, expectedLoss }) => (
+            {!profitEstimateIssue && result.afterSales.caseLosses.filter(({ rate }) => rate > 0).map(({ id, label, rate, expectedLoss }) => (
               <p className="tabular-nums" key={id}>{label} {rate.toFixed(2)}% · 每笔下单分摊 ¥{expectedLoss.toFixed(2)}</p>
             ))}
             {result.afterSales.whdResales.map(({ label, netRecoveryRMB, resaleRate }) => (

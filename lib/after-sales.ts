@@ -19,7 +19,9 @@ export interface AfterSalesCase {
 }
 
 export interface AfterSalesSettings {
-  mode: "overall" | "detailed";
+  mode: "universal" | "overall" | "detailed";
+  universalRate?: number;
+  universalLossRMB?: number;
   overall?: AfterSalesCase;
   overallScenarioRates?: Partial<Record<AfterSalesScenario, number>>;
   cancelled?: AfterSalesCase;
@@ -33,7 +35,7 @@ export const AFTER_SALES_SCENARIOS = [
   { id: "reference", label: "基准", rate: 10 },
   { id: "high", label: "高", rate: 20 },
 ] as const;
-export const DEFAULT_AFTER_SALES: AfterSalesSettings = { mode: "overall", overall: { rate: 10, handling: "estimate" } };
+export const DEFAULT_AFTER_SALES: AfterSalesSettings = { mode: "universal", universalRate: 10 };
 
 // 用于演示互斥事件的录入方式，并使三项合计与总体 10% 基准一致。
 export const AFTER_SALES_DETAIL_EXAMPLE = { cancelled: 2, refused: 3, returned: 5 } as const;
@@ -51,6 +53,7 @@ interface PriceLine { rate: number; fixed: number }
 interface LossInputs {
   rubPerCny: number;
   itemWeightGrams?: number;
+  itemVolumeLiters?: number;
   orderItemCount?: number; // 手填售后净损失、额外费用和净回收按原订单填写
   productAndPacking: number;
   shipping: number;
@@ -79,6 +82,11 @@ type CaseId = "overall" | "cancelled" | "refused" | "returned";
 export const WHD_MIN_PRICE_RUB = 500;
 
 function cases(settings: AfterSalesSettings): { id: CaseId; label: string; value?: AfterSalesCase }[] {
+  if (settings.mode === "universal") return [{ id: "overall", label: "通用售后", value: {
+    rate: settings.universalRate ?? 10,
+    handling: settings.universalLossRMB === undefined ? "estimate" : "manual",
+    manualLossRMB: settings.universalLossRMB,
+  } }];
   return settings.mode === "overall"
     ? [{ id: "overall", label: "总体售后", value: settings.overall }]
     : [{ id: "cancelled", label: "发货前取消", value: { handling: "estimate", ...settings.cancelled } },
@@ -98,7 +106,7 @@ export function getWhdPriceIssue(settings: AfterSalesSettings | undefined, backe
   return null;
 }
 
-function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase, itemWeightGrams?: number): string | null {
+function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase, itemWeightGrams?: number, itemVolumeLiters?: number): string | null {
   if (!value?.handling) return `请选择${label}的测算方式。`;
   if (!["estimate", "destroy", "local-resale", "manual"].includes(value.handling)) return `${label}的测算方式无效。`;
   if (id === "cancelled" && value.handling !== "estimate" && value.handling !== "manual") return "发货前取消应估算已发生费用或手填净损失。";
@@ -109,7 +117,7 @@ function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase, itemWei
   if (id !== "cancelled" && value.importVatRefundPercent !== undefined
     && (!isAmount(value.importVatRefundPercent) || value.importVatRefundPercent > 100)) return `${label}的进口 VAT 冲回比例须介于 0% 和 100%。`;
   if (isItemizedWhd(value)) {
-    const issue = getWhdResaleIssue(value.whd, itemWeightGrams);
+    const issue = getWhdResaleIssue(value.whd, itemWeightGrams, itemVolumeLiters);
     if (issue) return `${label}的 WHD 二次销售：${issue}。`;
   } else if (value.handling === "local-resale" && !Number.isFinite(value.recoveryRMB)) {
     return `请填写${label}的 WHD 净回收额，无回收时填 0。`;
@@ -117,9 +125,9 @@ function getCaseIssue(id: CaseId, label: string, value?: AfterSalesCase, itemWei
   return null;
 }
 
-export function getAfterSalesIssue(settings?: AfterSalesSettings, itemWeightGrams?: number): string | null {
+export function getAfterSalesIssue(settings?: AfterSalesSettings, itemWeightGrams?: number, itemVolumeLiters?: number): string | null {
   if (!settings) return null;
-  if (settings.mode !== "overall" && settings.mode !== "detailed") return "售后测算模式无效。";
+  if (!["universal", "overall", "detailed"].includes(settings.mode)) return "售后测算模式无效。";
   const selected = cases(settings);
   if (selected.some(({ value }) => value?.rate !== undefined && !isAmount(value.rate))
     || compareCurrencyAmount(selected.reduce((sum, { value }) => sum + numberOrZero(value?.rate), 0), 100) >= 0) {
@@ -127,14 +135,14 @@ export function getAfterSalesIssue(settings?: AfterSalesSettings, itemWeightGram
   }
   for (const { id, label, value } of selected) {
     if (!value || !numberOrZero(value.rate)) continue;
-    const issue = getCaseIssue(id, label, value, itemWeightGrams);
+    const issue = getCaseIssue(id, label, value, itemWeightGrams, itemVolumeLiters);
     if (issue) return issue;
   }
   return null;
 }
 
 /** 损失金额随候选售价变化。正算与反推共用同一个分段线性模型。 */
-export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInputs) {
+export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInputs, priceRMB = 0) {
   let afterSalesRate = 0;
   const orderItemCount = Math.max(1, Math.floor(numberOrZero(costs.orderItemCount)));
   const loss: PriceLine = { rate: 0, fixed: 0 };
@@ -143,7 +151,7 @@ export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInpu
   for (const { id, label, value } of cases(settings)) {
     const rate = numberOrZero(value?.rate);
     const share = rate / 100;
-    if (!value?.handling || (rate === 0 && (id !== "overall" || getCaseIssue(id, label, value, costs.itemWeightGrams)))) continue;
+    if (!value?.handling || (rate === 0 && (id !== "overall" || getCaseIssue(id, label, value, costs.itemWeightGrams, costs.itemVolumeLiters)))) continue;
     afterSalesRate += rate;
     const localCost = numberOrZero(value.localCostRMB) / orderItemCount;
     let line: PriceLine;
@@ -155,17 +163,17 @@ export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInpu
       line = { rate: costs.advertising.rate, fixed: costs.advertising.fixed + localCost };
     } else {
       const itemizedWhd = isItemizedWhd(value);
-      const whd = itemizedWhd ? calculateWhdResale(value.whd, costs.rubPerCny, costs.itemWeightGrams) : undefined;
+      const whd = itemizedWhd ? calculateWhdResale(value.whd, costs.rubPerCny, costs.itemWeightGrams, priceRMB * costs.rubPerCny, costs.itemVolumeLiters) : undefined;
       if (whd && share > 0) whdResales.push({ label, ...whd });
       const recovery = itemizedWhd
-        ? whd?.netRecoveryRMB ?? 0
+        ? whd?.fixedRecoveryRMB ?? 0
         : value.handling === "local-resale" && Number.isFinite(value.recoveryRMB) ? value.recoveryRMB! / orderItemCount : 0;
       const shipping = !itemizedWhd && value.retainShipping === false ? 0 : costs.shipping;
       const service = value.retainServiceFee === false ? ZERO_LINE : costs.logisticsService;
       const vat = costs.importVat ?? ZERO_LINE;
       const refundShare = Math.min(100, numberOrZero(value.importVatRefundPercent)) / 100;
       line = {
-        rate: costs.advertising.rate + costs.importTax.rate + service.rate - vat.rate * refundShare,
+        rate: costs.advertising.rate + costs.importTax.rate + service.rate - vat.rate * refundShare - (whd?.recoveryRate ?? 0),
         fixed: costs.productAndPacking + localCost - recovery + shipping
           + costs.advertising.fixed + costs.importTax.fixed + service.fixed - vat.fixed * refundShare,
       };
@@ -180,7 +188,7 @@ export function afterSalesLossLine(settings: AfterSalesSettings, costs: LossInpu
 }
 
 export function estimateAfterSales(settings: AfterSalesSettings, costs: LossInputs, priceRMB: number, signedProfit: number) {
-  const { successShare, loss, whdResales, caseLines } = afterSalesLossLine(settings, costs);
+  const { successShare, loss, whdResales, caseLines } = afterSalesLossLine(settings, costs, priceRMB);
   const expectedLoss = loss.rate * priceRMB + loss.fixed;
   const expectedRevenue = priceRMB * successShare;
   const netProfit = signedProfit * successShare - expectedLoss;

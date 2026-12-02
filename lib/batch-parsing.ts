@@ -7,9 +7,29 @@ export interface BatchInputRow extends Partial<CalculationInput> {
   sku?: string;
   targetPrice?: { amount: number; currency: Exclude<Currency, "CNY"> };
   targetPriceError?: string;
+  estimateTargetPrice?: boolean;
   backendPriceError?: string;
   customsDutyRMB?: number;
   customsDutyError?: string;
+  productInputError?: string;
+}
+
+/** 当前单品提供共享费用；商品事实属于当前行。缺失的必填值由 productInputError 阻止报价。 */
+export function getBatchProductFields(row: BatchInputRow) {
+  return {
+    primaryCategory: row.primaryCategory ?? "",
+    secondaryCategory: row.secondaryCategory ?? "",
+    tertiaryCategory: row.tertiaryCategory ?? "",
+    length: row.length ?? 0,
+    width: row.width ?? 0,
+    height: row.height ?? 0,
+    weight: row.weight ?? 0,
+    purchaseCost: row.purchaseCost ?? 0,
+    hasBattery: row.hasBattery ?? false,
+    hasLiquid: row.hasLiquid ?? false,
+    multiItemCount: 1,
+    multiItemParcel: undefined,
+  };
 }
 
 export interface BatchParseResult {
@@ -22,9 +42,11 @@ function parseNumeric(value: string): number {
   return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 }
 
-function parseYesNo(value: string): boolean {
+function parseYesNo(value: string): boolean | undefined {
   const normalized = value.trim().toLowerCase();
-  return normalized === "是" || normalized === "yes" || normalized === "true" || normalized === "1";
+  if (["是", "yes", "true", "1"].includes(normalized)) return true;
+  if (["否", "no", "false", "0"].includes(normalized)) return false;
+  return undefined;
 }
 
 const currencyTokens: Record<string, Currency> = {
@@ -38,6 +60,44 @@ const currencyTokenPattern = /俄罗斯卢布|人民币|卢布|欧元|РУБ\.?|
 const pricePrefix = new RegExp(`^(?:${currencyTokenPattern.source})\\s*`, "iu");
 const priceSuffix = new RegExp(`\\s*(?:${currencyTokenPattern.source})$`, "iu");
 const numberPattern = /^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+|\d{1,3}(?: \d{3})+(?:[.,]\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+(?:,\d+)?)$/u;
+
+type NumericField = "length" | "width" | "height" | "weight" | "purchaseCost" | "domesticShipping" | "packagingFee";
+const dimensionUnits: Record<string, number> = { cm: 1, 厘米: 1, mm: 0.1, 毫米: 0.1, m: 100, 米: 100 };
+const weightUnits: Record<string, number> = { g: 1, 克: 1, kg: 1000, 千克: 1000, 公斤: 1000 };
+const yuanUnits: Record<string, number> = { cny: 1, rmb: 1, 人民币: 1, 元: 1, "¥": 1 };
+const numericFields: { field: NumericField; label: string; name: RegExp; units: Record<string, number>; positive: boolean }[] = [
+  { field: "length", label: "包装长", name: /^(?:商品|包装|包裹)?长(?:度)?$/, units: dimensionUnits, positive: true },
+  { field: "width", label: "包装宽", name: /^(?:商品|包装|包裹)?宽(?:度)?$/, units: dimensionUnits, positive: true },
+  { field: "height", label: "包装高", name: /^(?:商品|包装|包裹)?高(?:度)?$/, units: dimensionUnits, positive: true },
+  { field: "weight", label: "重量", name: /^(?:商品|包装|包裹|实际|实际物理)?(?:重|重量|实重)$/, units: weightUnits, positive: true },
+  { field: "purchaseCost", label: "采购成本", name: /^(?:单件|商品)?采购(?:成本|价格|价)?$/, units: yuanUnits, positive: false },
+  { field: "domesticShipping", label: "国内头程", name: /^(?:国内)?头程(?:运费|费用|费)?$/, units: yuanUnits, positive: false },
+  { field: "packagingFee", label: "包装费", name: /^包装(?:杂费|费用|费|成本)?$/, units: yuanUnits, positive: false },
+];
+
+function getNumericColumn(header: string) {
+  const normalized = header.trim().toLowerCase();
+  // 兼容「重量(kg)」「重量 kg」「长度cm」及旧表无单位表头。
+  const parts = /^(.*?)(?:\s*\(([^()]*)\)|\s*[/_-]?\s*(mm|cm|kg|g|m|rmb|cny|usd|rub|eur|毫米|厘米|公斤|千克|克|米|人民币|元|¥|₽|€))?$/.exec(normalized);
+  const definition = numericFields.find(({ name }) => name.test(parts?.[1]?.trim() ?? ""));
+  if (!definition) return undefined;
+  const unit = (parts?.[2] ?? parts?.[3])?.trim();
+  return { ...definition, unit, scale: unit ? definition.units[unit] : 1 };
+}
+
+function getBatchAmount(value: string, column: NonNullable<ReturnType<typeof getNumericColumn>>) {
+  const parts = /^([^+\-\d.,]*)([+\-]?[\d.,\s]+)([^\d.,\s]*)$/.exec(value.toLowerCase());
+  if (!parts || column.scale === undefined) return undefined;
+  const numeric = parts[2].trim();
+  const markedUnits = [parts[1].trim(), parts[3].trim()].filter(Boolean);
+  const unitScale = markedUnits.length ? column.units[markedUnits[0]] : column.scale;
+  if (!numberPattern.test(numeric) || unitScale === undefined
+    || markedUnits.some((unit) => column.units[unit] !== unitScale)
+    || (column.unit && column.scale !== unitScale)) return undefined;
+  const amount = parseEuropeanNumber(numeric) * unitScale;
+  if (amount === 0 && /[1-9]/.test(numeric)) return undefined;
+  return Number.isFinite(amount) && (column.positive ? amount > 0 : amount >= 0) ? amount : undefined;
+}
 
 function readCurrency(token: string | undefined): Currency | undefined {
   return token ? currencyTokens[token.trim().toUpperCase()] : undefined;
@@ -55,12 +115,12 @@ function readBatchTargetPrice(
   values: string[],
   priceColumns: { index: number; marker: string }[],
   currencyColumns: number[],
-): Pick<BatchInputRow, "targetPrice" | "targetPriceRMB" | "targetPriceError"> {
+): Pick<BatchInputRow, "targetPrice" | "targetPriceRMB" | "targetPriceError" | "estimateTargetPrice"> {
   const filled = priceColumns.flatMap(({ index, marker }) => {
     const value = String(values[index] ?? "").normalize("NFKC").trim();
     return value ? [{ value, marker }] : [];
   });
-  if (!filled.length) return { targetPriceError: "缺少目标售价" };
+  if (!filled.length) return priceColumns.length ? { estimateTargetPrice: true } : { targetPriceError: "缺少目标售价列" };
   if (filled.length > 1) return { targetPriceError: "目标售价有多列填写，每行只能填写一列售价" };
 
   const { value, marker } = filled[0];
@@ -105,6 +165,7 @@ export function parseBatchInput(csvContent: string): BatchParseResult {
     return marker === undefined ? [] : [{ index, marker }];
   });
   const currencyColumns = headers.flatMap((header, index) => currencyColumn.test(header.toUpperCase()) ? [index] : []);
+  const numericColumns = headers.map(getNumericColumn);
   const rows: BatchInputRow[] = [];
 
   for (let i = 1; i < data.length; i++) {
@@ -115,12 +176,30 @@ export function parseBatchInput(csvContent: string): BatchParseResult {
     }
 
     const row: BatchInputRow = {};
+    const fieldErrors: string[] = [];
     const targetPrice = readBatchTargetPrice(values, priceColumns, currencyColumns);
     const firstPriceColumn = priceColumns[0]?.index;
     headers.forEach((header, idx) => {
       if (idx === firstPriceColumn) Object.assign(row, targetPrice);
-      const value = String(values[idx] || "").trim();
+      const value = String(values[idx] ?? "").normalize("NFKC").trim();
       const key = header.toLowerCase();
+      const numeric = numericColumns[idx];
+      if (numeric) {
+        if (!value) return;
+        if (row[numeric.field] !== undefined) {
+          fieldErrors.push(`${numeric.label}重复填写`);
+          return;
+        }
+        const scaled = getBatchAmount(value, numeric);
+        if (scaled === undefined) {
+          row[numeric.field] = 0;
+          fieldErrors.push(numeric.scale === undefined ? `${numeric.label}的列单位无法识别` :
+            `${numeric.label}须填${numeric.positive ? "正数" : "非负数"}，单位按表头填写`);
+        } else {
+          row[numeric.field] = scaled;
+        }
+        return;
+      }
 
       if (key.includes("sku") || key.includes("编号")) {
         row.sku = value;
@@ -140,15 +219,12 @@ export function parseBatchInput(csvContent: string): BatchParseResult {
           else row.customsDutyError = "手动关税须为有效的人民币非负金额";
         }
       }
-      else if (key.includes("长度")) row.length = parseNumeric(value);
-      else if (key.includes("宽度")) row.width = parseNumeric(value);
-      else if (key.includes("高度")) row.height = parseNumeric(value);
-      else if (key.includes("重量")) row.weight = parseNumeric(value);
-      else if (key.includes("采购")) row.purchaseCost = parseNumeric(value);
-      else if (key.includes("头程")) row.domesticShipping = parseNumeric(value);
-      else if (key.includes("包装")) row.packagingFee = parseNumeric(value);
-      else if (key.includes("带电")) row.hasBattery = parseYesNo(value);
-      else if (key.includes("液体")) row.hasLiquid = parseYesNo(value);
+      else if (key.includes("带电") || key.includes("液体")) {
+        if (!value) return;
+        const flag = parseYesNo(value);
+        if (flag === undefined) fieldErrors.push(`${header}须填是/否、true/false 或 1/0`);
+        else row[key.includes("带电") ? "hasBattery" : "hasLiquid"] = flag;
+      }
       else if (key.includes("一级")) row.primaryCategory = value;
       else if (key.includes("二级")) row.secondaryCategory = value;
       else if (key.includes("三级")) row.tertiaryCategory = value;
@@ -158,9 +234,13 @@ export function parseBatchInput(csvContent: string): BatchParseResult {
     const missingCore: string[] = [];
     if (!row.primaryCategory) missingCore.push("一级类目");
     if (!row.secondaryCategory) missingCore.push("二级类目");
-    if (!row.weight) missingCore.push("重量");
+    for (const { field, label } of numericFields) {
+      if (field !== "domesticShipping" && field !== "packagingFee" && row[field] === undefined) missingCore.push(label);
+    }
+    if (missingCore.length) fieldErrors.unshift(`缺少核心字段：${missingCore.join("、")}`);
+    if (fieldErrors.length) row.productInputError = fieldErrors.join("，");
     const issues = [
-      missingCore.length ? `缺少核心字段：${missingCore.join("、")}` : "",
+      row.productInputError,
       row.targetPriceError,
       row.backendPriceError,
       row.customsDutyError,

@@ -38,7 +38,7 @@ function RateField({ id, label, value, onChange }: {
   );
 }
 
-export function ExchangeRateControl({ open, onOpenChange, mode, onModeChange, rates, onManualChange, quote, loading, failed, onRefresh, exchangeRateBuffer = 0, onExchangeRateBufferChange, customsReferenceRates, customsOverrideRubPerEur }: {
+export function ExchangeRateControl({ open, onOpenChange, mode, onModeChange, rates, onManualChange, quote, loading, failed, onRefresh, exchangeRateBuffer = 0, onExchangeRateBufferChange, customsReferenceRates, usingCbrQuote, customsOverrideRubPerEur }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   mode: ExchangeRateMode;
@@ -52,6 +52,7 @@ export function ExchangeRateControl({ open, onOpenChange, mode, onModeChange, ra
   exchangeRateBuffer?: number;
   onExchangeRateBufferChange?: (buffer: number) => void;
   customsReferenceRates?: CustomsExchangeRates;
+  usingCbrQuote?: boolean;
   customsOverrideRubPerEur?: number;
 }) {
   const [amount, setAmount] = useState("1");
@@ -59,7 +60,7 @@ export function ExchangeRateControl({ open, onOpenChange, mode, onModeChange, ra
   const cnyToEur = convertCurrency(1, "CNY", "EUR", rates);
   const auto = mode === "auto";
   const format = (value: number | undefined) => value === undefined ? "—" : exchangeFormat.format(value);
-  const onlineStatus = loading ? "正在获取在线汇率…" : failed
+  const onlineStatus = usingCbrQuote ? `当前按俄罗斯央行 ${customsReferenceRates?.effectiveDate} 日汇率估算。` : loading ? "正在获取在线汇率…" : failed
     ? (quote ? "更新失败，正在使用上次获取的汇率。" : "在线汇率不可用，正在使用原有汇率。可切换手填。")
     : (quote ? "在线汇率已应用" : "等待获取在线汇率");
 
