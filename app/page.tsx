@@ -842,6 +842,30 @@ export default function Home() {
     setInput((prev) => ({ ...prev, targetPriceRMB: priceRMB }));
   }, [favoriteChannels, getShippingChannels, input, isFavoritesFilter, providers]);
 
+  const applyTwentyPercentTarget = useCallback(() => {
+    if (lockedMargin !== null && lockedMargin !== 20) return;
+    if (!commission || recommendationIssue) {
+      setUploadToast({ message: recommendationIssue ?? "请先选择商品类目。", type: "error" });
+      return;
+    }
+
+    updateTargetMargin(20);
+    // 显式按 20% 求解，不依赖目标利润率状态更新后的下一次渲染。
+    const quote = targetMargin === 20 && pricingRecommendations
+      ? pricingRecommendations
+      : calculatePricingRecommendations(input, commission, recommendationChannels, 20, selectedChannel?.id);
+    if (!quote.recommended?.meetsTarget) {
+      const taxIssue = quote.pendingTax && result.importCustoms ? importTaxPendingMessage(result.importCustoms.basis) : null;
+      setUploadToast({
+        message: taxIssue ?? "当前物流和成本条件下，没有达到 20% 目标利润率的可发售价。",
+        type: "error",
+      });
+      return;
+    }
+    applyPricingOption(quote.recommended.priceRMB, quote.recommended.channelId);
+  }, [applyPricingOption, commission, input, lockedMargin, pricingRecommendations, recommendationChannels,
+    recommendationIssue, result.importCustoms, selectedChannel?.id, targetMargin, updateTargetMargin]);
+
 
   const handleInputChange = useCallback((newInput: CalculationInput) => {
     const prevCount = prevMultiItemCountRef.current;
@@ -2254,6 +2278,7 @@ export default function Home() {
                 currentProfitMargin={result.profitMargin}
                 pricingTargetMargin={targetMargin}
                 onPricingTargetChange={updateTargetMargin}
+                onApplyTwentyPercent={applyTwentyPercentTarget}
                 onOpenPricingRecommendations={openPricingRecommendations}
                 adRiskControl={result.adRiskControl}
                 shippingData={shippingData}

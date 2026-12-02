@@ -60,6 +60,7 @@ interface InputPanelProps {
   currentProfitMargin?: number; // 当前实际利润率 (%)
   pricingTargetMargin: number;
   onPricingTargetChange: (target: number) => void;
+  onApplyTwentyPercent: () => void;
   onOpenPricingRecommendations: () => void;
   onReset?: () => void; // 一键重置回调
   // 广告风控数据
@@ -210,7 +211,7 @@ function Section({
   );
 }
 
-export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onOpenPricingRecommendations, onReset, adRiskControl, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
+export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = 'RMB', currentProfitMargin, pricingTargetMargin, onPricingTargetChange, onApplyTwentyPercent, onOpenPricingRecommendations, onReset, adRiskControl, shippingData = [], selectedBillingInfo, lockedMargin = null, onToggleMarginLock, onCopyOzonPrice, onOpenExchangeRates }: InputPanelProps) {
   const { getCategories } = useDataHub();
   const categories = useMemo(() => getCategories(), [getCategories]);
   const [categorySearch, setCategorySearch] = useState("");
@@ -1142,7 +1143,7 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
                 </TooltipTrigger>
                 <TooltipContent side="top" sideOffset={8} className="max-w-xs z-[9999] bg-white border border-slate-200 shadow-lg p-3">
                   <p className="text-xs text-slate-600">
-                    {lockedMargin !== null ? "已锁定推荐目标，点击解锁后可编辑。" : "固定推荐目标。售价在采纳方案后更新。"}
+                    {lockedMargin !== null ? "已锁定推荐目标，点击解锁后可编辑。" : "固定推荐目标。手动修改利润率只更新建议，20% 快捷按钮会反推并填入售价。"}
                   </p>
                 </TooltipContent>
               </Tooltip>
@@ -1169,13 +1170,14 @@ export function InputPanel({ input, onInputChange, rivalPrice, rivalCurrency = '
               </div>
               <button
                 type="button"
-                disabled={lockedMargin !== null}
+                disabled={lockedMargin !== null && lockedMargin !== 20}
                 onClick={() => {
                   setTargetMarginDraft(null);
-                  onPricingTargetChange(20);
+                  onApplyTwentyPercent();
                 }}
                 className="h-8 w-11 shrink-0 cursor-pointer rounded-md border border-primary/25 bg-accent text-[10px] font-bold text-primary transition-colors hover:border-primary/50 disabled:cursor-not-allowed disabled:opacity-40"
-                aria-label="将目标利润率设为 20%"
+                aria-label="按 20% 反推并填入售价"
+                title="按 20% 目标利润率反推并填入最低达标售价"
               >
                 20%
               </button>
